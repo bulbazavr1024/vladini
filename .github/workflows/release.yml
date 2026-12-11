@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             archive: vladini-macos-arm64.tar.gz
           - os: windows-latest
             archive: vladini-windows-x86_64.zip
