@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -6,13 +7,18 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
+use serde_json::json;
 
+use vladini::agent_media::{generate_storyboard, visual_diff};
+use vladini::ai_bridge::{ocr_image, transcribe_media};
 use vladini::cli::{Cli, Command};
 use vladini::config::{Preset, ProcessingConfig, StripMode};
 use vladini::converter::{
     AUDIO_EXTENSIONS, ConvertFormat, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, convert_image_file,
     convert_media, is_image_extension,
 };
+use vladini::doc::read_document;
+use vladini::files::{find_exact_duplicates, find_visual_duplicates, hash_file};
 use vladini::format::ImageFormat;
 use vladini::image_ops::{
     CropOptions, crop_image_bytes, generate_favicons, paste_clipboard_image,
@@ -21,6 +27,7 @@ use vladini::inspect::{inspect_human, inspect_json};
 use vladini::io::{
     collect_files, collect_files_matching, create_backup, read_file, resolve_output, write_file,
 };
+use vladini::mcp::run_mcp_server;
 use vladini::pdf::images_to_pdf;
 use vladini::pipeline::Pipeline;
 use vladini::processor::jpg::JpgProcessor;
@@ -30,13 +37,29 @@ use vladini::processor::png::PngProcessor;
 use vladini::processor::wav::WavProcessor;
 use vladini::processor::webp::WebpProcessor;
 use vladini::report::{FileResult, Report};
+use vladini::skill::{SKILL_MD, install_skill};
 use vladini::updater::run_update;
 use vladini::video::{concat_media, mute_video, trim_media};
 
+fn make_progress_bar(len: u64, json_mode: bool) -> ProgressBar {
+    if json_mode || !std::io::stdout().is_terminal() {
+        return ProgressBar::hidden();
+    }
+    let pb = ProgressBar::new(len);
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template("{spinner:.green} [{bar:40.cyan/blue}] {pos}/{len} {msg}")
+            .unwrap()
+            .progress_chars("█▓░"),
+    );
+    pb
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let json_mode = cli.json;
 
-    // Init logging
+    // Init logging (always writes to stderr so stdout JSON/MCP stays clean)
     let log_level = if cli.verbose { "debug" } else { "warn" };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(log_level)).init();
 
@@ -75,7 +98,7 @@ fn main() -> Result<()> {
                 *mute,
                 *speed_rate,
             );
-            handle_compress(input, output.as_deref(), *recursive, *jobs, &config)
+            handle_compress(input, output.as_deref(), *recursive, *jobs, json_mode, &config)
         }
         Command::Convert {
             input,
@@ -120,7 +143,6 @@ fn main() -> Result<()> {
             if let Some(p) = preset {
                 p.apply(&mut config, quality.is_some(), strip.is_some());
             }
-            // `convert clip.webm clip.mp3` works without --to; `--preset web` defaults to webp
             let to = to
                 .clone()
                 .or_else(|| {
@@ -136,14 +158,11 @@ fn main() -> Result<()> {
                 *recursive,
                 *jobs,
                 *delete_source,
+                json_mode,
                 &config,
             )
         }
-        Command::Inspect {
-            input,
-            recursive,
-            json,
-        } => handle_inspect(input, *recursive, *json),
+        Command::Inspect { input, recursive } => handle_inspect(input, *recursive, json_mode),
         Command::Extract {
             input,
             output,
@@ -160,6 +179,7 @@ fn main() -> Result<()> {
             start.as_deref(),
             end.as_deref(),
             *recursive,
+            json_mode,
         ),
         Command::Trim {
             input,
@@ -178,25 +198,36 @@ fn main() -> Result<()> {
                 *mute,
             )?;
             let out_size = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
-            println!(
-                "Trimmed {} → {} ({:.2} MB)",
-                input.display(),
-                output.display(),
-                out_size as f64 / 1024.0 / 1024.0
-            );
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "input": input.display().to_string(),
+                        "output": output.display().to_string(),
+                        "output_bytes": out_size,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Trimmed {} → {} ({:.2} MB)",
+                    input.display(),
+                    output.display(),
+                    out_size as f64 / 1024.0 / 1024.0
+                );
+            }
             Ok(())
         }
         Command::Concat {
             inputs,
             output,
             reencode,
-        } => handle_concat(inputs, output, *reencode),
+        } => handle_concat(inputs, output, *reencode, json_mode),
         Command::Mute {
             input,
             output,
             recursive,
             backup,
-        } => handle_mute(input, output.as_deref(), *recursive, *backup),
+        } => handle_mute(input, output.as_deref(), *recursive, *backup, json_mode),
         Command::Crop {
             input,
             output,
@@ -220,7 +251,15 @@ fn main() -> Result<()> {
                 width: *width,
                 height: *height,
             };
-            handle_crop(input, output.as_deref(), *recursive, *backup, *dry_run, &opts)
+            handle_crop(
+                input,
+                output.as_deref(),
+                *recursive,
+                *backup,
+                *dry_run,
+                json_mode,
+                &opts,
+            )
         }
         Command::Strip {
             input,
@@ -237,7 +276,7 @@ fn main() -> Result<()> {
                 dry_run: *dry_run,
                 ..Default::default()
             };
-            handle_compress(input, output.as_deref(), *recursive, None, &config)
+            handle_compress(input, output.as_deref(), *recursive, None, json_mode, &config)
         }
         Command::Pdf {
             inputs,
@@ -246,20 +285,30 @@ fn main() -> Result<()> {
             width,
             height,
             recursive,
-        } => handle_pdf(inputs, output, *quality, *width, *height, *recursive),
+        } => handle_pdf(inputs, output, *quality, *width, *height, *recursive, json_mode),
         Command::Favicon {
             input,
             output,
             name,
         } => {
             let created = generate_favicons(input, output, name)?;
-            println!(
-                "Generated {} favicon files in {}:",
-                created.len(),
-                output.display()
-            );
-            for path in created {
-                println!("  ✓ {}", path.display());
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "output_dir": output.display().to_string(),
+                        "files": created.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "Generated {} favicon files in {}:",
+                    created.len(),
+                    output.display()
+                );
+                for path in created {
+                    println!("  ✓ {}", path.display());
+                }
             }
             Ok(())
         }
@@ -287,15 +336,250 @@ fn main() -> Result<()> {
             } else {
                 0.0
             };
-            println!(
-                "Saved clipboard image → {} ({:.1} KB → {:.1} KB, {:.1}% reduction)",
-                output.display(),
-                raw_len as f64 / 1024.0,
-                out_len as f64 / 1024.0,
-                pct
-            );
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "output": output.display().to_string(),
+                        "clipboard_bytes": raw_len,
+                        "output_bytes": out_len,
+                        "savings_pct": (pct * 10.0).round() / 10.0,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Saved clipboard image → {} ({:.1} KB → {:.1} KB, {:.1}% reduction)",
+                    output.display(),
+                    raw_len as f64 / 1024.0,
+                    out_len as f64 / 1024.0,
+                    pct
+                );
+            }
             Ok(())
         }
+        Command::Storyboard {
+            input,
+            output,
+            cols,
+            rows,
+            width,
+            start,
+            end,
+        } => {
+            let rep = generate_storyboard(
+                input,
+                output,
+                *cols,
+                *rows,
+                *width,
+                start.as_deref(),
+                end.as_deref(),
+            )?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&rep.to_json())?);
+            } else {
+                println!(
+                    "Storyboard → {} ({}x{}, {} frames, {}x{} grid)",
+                    rep.output.display(),
+                    rep.width,
+                    rep.height,
+                    rep.frames,
+                    rep.cols,
+                    rep.rows
+                );
+            }
+            Ok(())
+        }
+        Command::Diff {
+            before,
+            after,
+            output,
+            threshold,
+        } => {
+            let rep = visual_diff(before, after, output.as_deref(), *threshold)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&rep.to_json())?);
+            } else {
+                println!(
+                    "Diff: {:.2}% changed ({}/{} pixels, mean delta {:.2})",
+                    rep.changed_pct, rep.changed_pixels, rep.total_pixels, rep.mean_abs_diff
+                );
+                if rep.size_mismatch {
+                    println!(
+                        "  Size mismatch: {}x{} vs {}x{}",
+                        rep.before_dims.0, rep.before_dims.1, rep.after_dims.0, rep.after_dims.1
+                    );
+                }
+                if let Some([x, y, w, h]) = rep.bounding_box {
+                    println!("  Changed region: x={} y={} {}x{}", x, y, w, h);
+                }
+                if let Some(ref out) = rep.diff_output {
+                    println!("  Visual diff saved → {}", out.display());
+                }
+            }
+            Ok(())
+        }
+        Command::Doc {
+            input,
+            format,
+            output,
+        } => {
+            let content = read_document(input, format)?;
+            if let Some(out_path) = output {
+                write_file(out_path, content.as_bytes())?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "input": input.display().to_string(),
+                            "output": out_path.display().to_string(),
+                            "chars": content.len(),
+                        }))?
+                    );
+                } else {
+                    println!("Extracted {} chars → {}", content.len(), out_path.display());
+                }
+            } else if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "input": input.display().to_string(),
+                        "format": format,
+                        "chars": content.len(),
+                        "content": content,
+                    }))?
+                );
+            } else {
+                println!("{}", content);
+            }
+            Ok(())
+        }
+        Command::Ocr { input, lang, psm } => {
+            let text = ocr_image(input, lang, *psm)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "input": input.display().to_string(),
+                        "lang": lang,
+                        "chars": text.len(),
+                        "lines": text.lines().count(),
+                        "text": text,
+                    }))?
+                );
+            } else {
+                println!("{}", text);
+            }
+            Ok(())
+        }
+        Command::Transcribe {
+            input,
+            model,
+            lang,
+            format,
+            output,
+        } => {
+            let text = transcribe_media(input, model.as_deref(), lang, format)?;
+            if let Some(out_path) = output {
+                write_file(out_path, text.as_bytes())?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "input": input.display().to_string(),
+                            "output": out_path.display().to_string(),
+                            "format": format,
+                            "chars": text.len(),
+                        }))?
+                    );
+                } else {
+                    println!("Saved transcript ({} chars) → {}", text.len(), out_path.display());
+                }
+            } else if json_mode && format != "json" {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "input": input.display().to_string(),
+                        "format": format,
+                        "chars": text.len(),
+                        "text": text,
+                    }))?
+                );
+            } else {
+                println!("{}", text);
+            }
+            Ok(())
+        }
+        Command::Dedupe {
+            input,
+            recursive,
+            visual,
+            threshold,
+        } => {
+            let rep = if *visual {
+                find_visual_duplicates(input, *recursive, *threshold)?
+            } else {
+                find_exact_duplicates(input, *recursive)?
+            };
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&rep.to_json())?);
+            } else if rep.groups.is_empty() {
+                println!("No duplicates found ({} files scanned, mode: {}).", rep.scanned_files, rep.mode);
+            } else {
+                println!(
+                    "Found {} duplicate group(s) across {} files (mode: {}, reclaimable: {:.2} MB):",
+                    rep.groups.len(),
+                    rep.scanned_files,
+                    rep.mode,
+                    rep.total_reclaimable_bytes as f64 / 1024.0 / 1024.0
+                );
+                for (i, g) in rep.groups.iter().enumerate() {
+                    println!("\nGroup #{} [{}] ({} bytes reclaimable):", i + 1, &g.key[..g.key.len().min(16)], g.reclaimable_bytes);
+                    for f in &g.files {
+                        println!("  {}", f.display());
+                    }
+                }
+            }
+            Ok(())
+        }
+        Command::Hash { inputs } => {
+            let mut results = Vec::with_capacity(inputs.len());
+            for p in inputs {
+                results.push(hash_file(p)?);
+            }
+            if json_mode {
+                if results.len() == 1 {
+                    println!("{}", serde_json::to_string_pretty(&results[0].to_json())?);
+                } else {
+                    let arr: Vec<_> = results.iter().map(|r| r.to_json()).collect();
+                    println!("{}", serde_json::to_string_pretty(&arr)?);
+                }
+            } else {
+                for r in results {
+                    println!("{}  {:>10} B  {:32}  {}", r.sha256, r.size_bytes, r.mime, r.path.display());
+                }
+            }
+            Ok(())
+        }
+        Command::Skill { install, dir } => {
+            if *install {
+                let path = install_skill(dir.as_deref())?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "installed": path.display().to_string(),
+                        }))?
+                    );
+                } else {
+                    println!("Installed vladini agent skill → {}", path.display());
+                }
+            } else {
+                print!("{}", SKILL_MD);
+            }
+            Ok(())
+        }
+        Command::Mcp => run_mcp_server(),
         Command::Update { check } => run_update(*check),
         Command::Completions { shell } => {
             clap_complete::generate(*shell, &mut Cli::command(), "vladini", &mut std::io::stdout());
@@ -309,9 +593,9 @@ fn handle_compress(
     output: Option<&Path>,
     recursive: bool,
     jobs: Option<usize>,
+    json_mode: bool,
     config: &ProcessingConfig,
 ) -> Result<()> {
-    // Build pipeline
     let mut pipeline = Pipeline::new();
     pipeline.register(Box::new(PngProcessor));
     pipeline.register(Box::new(JpgProcessor));
@@ -320,40 +604,48 @@ fn handle_compress(
     pipeline.register(Box::new(WebpProcessor));
     pipeline.register(Box::new(Mp4Processor));
 
-    // Collect files
     let files = collect_files(input, recursive).context("Failed to collect input files")?;
 
     if files.is_empty() {
-        println!("No supported files found.");
-        return Ok(());
-    }
-
-    println!("Found {} file(s) to process.", files.len());
-
-    if config.dry_run {
-        println!("[dry-run] Would process:");
-        for f in &files {
-            let out = resolve_output(f, input, output);
-            println!("  {} → {}", f.display(), out.display());
+        if json_mode {
+            println!("{}", serde_json::to_string_pretty(&Report::new().to_json())?);
+        } else {
+            println!("No supported files found.");
         }
         return Ok(());
     }
 
-    // Progress bar
-    let pb = ProgressBar::new(files.len() as u64);
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template("{spinner:.green} [{bar:40.cyan/blue}] {pos}/{len} {msg}")
-            .unwrap()
-            .progress_chars("█▓░"),
-    );
+    if config.dry_run {
+        if json_mode {
+            let plan: Vec<_> = files
+                .iter()
+                .map(|f| {
+                    let out = resolve_output(f, input, output);
+                    json!({"input": f.display().to_string(), "output": out.display().to_string()})
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&json!({"dry_run": true, "files": plan}))?);
+        } else {
+            println!("Found {} file(s) to process.", files.len());
+            println!("[dry-run] Would process:");
+            for f in &files {
+                let out = resolve_output(f, input, output);
+                println!("  {} → {}", f.display(), out.display());
+            }
+        }
+        return Ok(());
+    }
 
+    if !json_mode {
+        println!("Found {} file(s) to process.", files.len());
+    }
+
+    let pb = make_progress_bar(files.len() as u64, json_mode);
     let report = Mutex::new(Report::new());
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(jobs.unwrap_or(0))
         .build()?;
 
-    // Process files in parallel
     pool.install(|| {
         files.par_iter().for_each(|input_path| {
             let output_path = resolve_output(input_path, input, output);
@@ -365,7 +657,6 @@ fn handle_compress(
                 let compressed = pipeline.process_file(input_path, &data, config)?;
                 let compressed_size = compressed.len() as u64;
 
-                // Always write when stripping metadata on audio or applying explicit transforms
                 let format = ImageFormat::from_path(input_path);
                 let force_write = (matches!(format, Some(ImageFormat::Mp3) | Some(ImageFormat::Wav))
                     && !matches!(config.strip, StripMode::None))
@@ -374,7 +665,6 @@ fn handle_compress(
                     || config.resize_width.is_some()
                     || config.resize_height.is_some();
 
-                // Skip if compressed is larger (unless metadata strip or explicit transform)
                 if compressed_size >= original_size && !force_write {
                     log::debug!(
                         "Skipping {} — compressed ({}) >= original ({})",
@@ -384,6 +674,7 @@ fn handle_compress(
                     );
                     return Ok(FileResult {
                         path: input_path.clone(),
+                        output_path: None,
                         original_size,
                         compressed_size: original_size,
                         skipped: true,
@@ -398,6 +689,7 @@ fn handle_compress(
 
                 Ok(FileResult {
                     path: input_path.clone(),
+                    output_path: Some(output_path.clone()),
                     original_size,
                     compressed_size,
                     skipped: false,
@@ -420,6 +712,7 @@ fn handle_compress(
                     log::error!("Error processing {}: {}", input_path.display(), e);
                     report.lock().unwrap().add(FileResult {
                         path: input_path.clone(),
+                        output_path: None,
                         original_size: 0,
                         compressed_size: 0,
                         skipped: false,
@@ -433,11 +726,17 @@ fn handle_compress(
     });
 
     pb.finish_with_message("Done!");
-    report.lock().unwrap().print_summary();
+    let rep = report.lock().unwrap();
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&rep.to_json())?);
+    } else {
+        rep.print_summary();
+    }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_convert(
     input: &Path,
     output: Option<&Path>,
@@ -445,9 +744,9 @@ fn handle_convert(
     recursive: bool,
     jobs: Option<usize>,
     delete_source: bool,
+    json_mode: bool,
     config: &ProcessingConfig,
 ) -> Result<()> {
-    // png/jpg/webp/avif go through the image encoders, everything else through ffmpeg
     let image_format = ConvertFormat::from_str(target_format_str);
     if image_format.is_some() && (config.start.is_some() || config.end.is_some()) {
         anyhow::bail!("--start/--end only apply to audio/video targets");
@@ -457,8 +756,6 @@ fn handle_convert(
         None => target_format_str.to_ascii_lowercase(),
     };
 
-    // In a mixed folder, only pick up files that can become the target:
-    // no cover art -> mp3, no phone clips -> jpg, no songs -> gif
     let audio_target = AUDIO_EXTENSIONS.contains(&target_ext.as_str());
     let image_target = target_ext != "gif" && is_image_extension(&target_ext);
     let files = collect_files_matching(input, recursive, |p| {
@@ -477,11 +774,14 @@ fn handle_convert(
     .context("Failed to collect input files")?;
 
     if files.is_empty() {
-        println!("No supported files found.");
+        if json_mode {
+            println!("{}", serde_json::to_string_pretty(&Report::new().to_json())?);
+        } else {
+            println!("No supported files found.");
+        }
         return Ok(());
     }
 
-    // Mirrors the input tree under the output dir, same as compress
     let outputs: Vec<PathBuf> = files
         .iter()
         .map(|f| resolve_output(f, input, output).with_extension(&target_ext))
@@ -492,38 +792,48 @@ fn handle_convert(
     }
 
     if config.dry_run {
-        println!(
-            "[dry-run] Would convert {} file(s) to {}:",
-            files.len(),
-            target_ext
-        );
-        for (src, dst) in files.iter().zip(&outputs) {
-            if src == dst {
-                println!("  [skip] {} (already {})", src.display(), target_ext);
-            } else if output_uses[dst] > 1 {
-                println!("  [conflict] {} → {}", src.display(), dst.display());
-            } else if delete_source {
-                println!("  {} → {} (and delete source)", src.display(), dst.display());
-            } else {
-                println!("  {} → {}", src.display(), dst.display());
+        if json_mode {
+            let plan: Vec<_> = files
+                .iter()
+                .zip(&outputs)
+                .map(|(src, dst)| {
+                    json!({
+                        "input": src.display().to_string(),
+                        "output": dst.display().to_string(),
+                        "skip": src == dst,
+                        "conflict": output_uses[dst] > 1,
+                        "delete_source": delete_source && src != dst,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&json!({"dry_run": true, "target": target_ext, "files": plan}))?);
+        } else {
+            println!(
+                "[dry-run] Would convert {} file(s) to {}:",
+                files.len(),
+                target_ext
+            );
+            for (src, dst) in files.iter().zip(&outputs) {
+                if src == dst {
+                    println!("  [skip] {} (already {})", src.display(), target_ext);
+                } else if output_uses[dst] > 1 {
+                    println!("  [conflict] {} → {}", src.display(), dst.display());
+                } else if delete_source {
+                    println!("  {} → {} (and delete source)", src.display(), dst.display());
+                } else {
+                    println!("  {} → {}", src.display(), dst.display());
+                }
             }
         }
         return Ok(());
     }
 
-    println!("Converting {} file(s) to {}...", files.len(), target_ext);
+    if !json_mode {
+        println!("Converting {} file(s) to {}...", files.len(), target_ext);
+    }
 
-    let pb = ProgressBar::new(files.len() as u64);
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template("{spinner:.green} [{bar:40.cyan/blue}] {pos}/{len} {msg}")
-            .unwrap()
-            .progress_chars("█▓░"),
-    );
-
+    let pb = make_progress_bar(files.len() as u64, json_mode);
     let report = Mutex::new(Report::new());
-
-    // 0 = rayon default (one thread per core)
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(jobs.unwrap_or(0))
         .build()?;
@@ -534,7 +844,6 @@ fn handle_convert(
             .zip(&outputs)
             .for_each(|(input_path, output_path)| {
                 let result = (|| -> std::result::Result<FileResult, anyhow::Error> {
-                    // clip.mkv + clip.mp3 -> clip.mp4 would race on (or overwrite a source) one file
                     if output_uses[output_path] > 1 {
                         anyhow::bail!(
                             "several inputs convert to {} - convert them separately",
@@ -542,10 +851,10 @@ fn handle_convert(
                         );
                     }
 
-                    // Already in the target format (no output given) — nothing to do
                     if output_path == input_path {
                         return Ok(FileResult {
                             path: input_path.clone(),
+                            output_path: None,
                             original_size: 0,
                             compressed_size: 0,
                             skipped: true,
@@ -584,6 +893,7 @@ fn handle_convert(
 
                     Ok(FileResult {
                         path: input_path.clone(),
+                        output_path: Some(output_path.clone()),
                         original_size,
                         compressed_size: converted_size,
                         skipped: false,
@@ -604,6 +914,7 @@ fn handle_convert(
                         log::error!("Error converting {}: {}", input_path.display(), e);
                         report.lock().unwrap().add(FileResult {
                             path: input_path.clone(),
+                            output_path: None,
                             original_size: 0,
                             compressed_size: 0,
                             skipped: false,
@@ -617,7 +928,12 @@ fn handle_convert(
     });
 
     pb.finish_with_message("Done!");
-    report.lock().unwrap().print_summary();
+    let rep = report.lock().unwrap();
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&rep.to_json())?);
+    } else {
+        rep.print_summary();
+    }
 
     Ok(())
 }
@@ -660,6 +976,7 @@ fn handle_inspect(input: &Path, recursive: bool, json_output: bool) -> Result<()
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_extract(
     input: &Path,
     output: &Path,
@@ -668,6 +985,7 @@ fn handle_extract(
     start: Option<&str>,
     end: Option<&str>,
     recursive: bool,
+    json_mode: bool,
 ) -> Result<()> {
     let is_video = |p: &Path| {
         p.extension()
@@ -687,7 +1005,11 @@ fn handle_extract(
         let videos = collect_files_matching(input, recursive, is_video)
             .context("Failed to collect input video files")?;
         if videos.is_empty() {
-            println!("No supported video files found.");
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&json!({"videos": 0, "frames": 0, "results": []}))?);
+            } else {
+                println!("No supported video files found.");
+            }
             return Ok(());
         }
         videos
@@ -698,34 +1020,68 @@ fn handle_extract(
     let total = video_files.len();
     let mut total_frames = 0usize;
     let mut errors = 0usize;
+    let mut json_results = Vec::new();
 
     for (i, video_path) in video_files.iter().enumerate() {
-        println!(
-            "[{}/{}] Extracting {} frames from {} at {} fps...",
-            i + 1,
-            total,
-            format,
-            video_path.display(),
-            fps
-        );
+        if !json_mode {
+            println!(
+                "[{}/{}] Extracting {} frames from {} at {} fps...",
+                i + 1,
+                total,
+                format,
+                video_path.display(),
+                fps
+            );
+        }
         match extract_frames(video_path, output, fps, format, start, end) {
             Ok(count) => {
-                println!("  ✓ Extracted {} frames", count);
+                if !json_mode {
+                    println!("  ✓ Extracted {} frames", count);
+                }
+                let stem = video_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("video");
+                json_results.push(json!({
+                    "input": video_path.display().to_string(),
+                    "frames_dir": output.join(format!("{}_frames", stem)).display().to_string(),
+                    "frames": count,
+                    "error": null,
+                }));
                 total_frames += count;
             }
             Err(e) => {
                 log::error!("Error extracting {}: {}", video_path.display(), e);
-                eprintln!("  ✗ Error: {}", e);
+                if !json_mode {
+                    eprintln!("  ✗ Error: {}", e);
+                }
+                json_results.push(json!({
+                    "input": video_path.display().to_string(),
+                    "frames": 0,
+                    "error": e.to_string(),
+                }));
                 errors += 1;
             }
         }
     }
 
-    println!("--- Summary ---");
-    println!(
-        "Videos: {} | Frames extracted: {} | Errors: {}",
-        total, total_frames, errors
-    );
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "videos": total,
+                "frames": total_frames,
+                "errors": errors,
+                "results": json_results,
+            }))?
+        );
+    } else {
+        println!("--- Summary ---");
+        println!(
+            "Videos: {} | Frames extracted: {} | Errors: {}",
+            total, total_frames, errors
+        );
+    }
 
     if errors > 0 && errors == total {
         anyhow::bail!("All extractions failed");
@@ -734,7 +1090,7 @@ fn handle_extract(
     Ok(())
 }
 
-fn handle_concat(inputs: &[PathBuf], output: &Path, reencode: bool) -> Result<()> {
+fn handle_concat(inputs: &[PathBuf], output: &Path, reencode: bool, json_mode: bool) -> Result<()> {
     let files = if inputs.len() == 1 && inputs[0].is_dir() {
         let mut found = collect_files_matching(&inputs[0], false, |p| {
             p.extension()
@@ -753,16 +1109,33 @@ fn handle_concat(inputs: &[PathBuf], output: &Path, reencode: bool) -> Result<()
 
     concat_media(&files, output, reencode)?;
     let out_size = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
-    println!(
-        "Concatenated {} file(s) → {} ({:.2} MB)",
-        files.len(),
-        output.display(),
-        out_size as f64 / 1024.0 / 1024.0
-    );
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "inputs": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "output": output.display().to_string(),
+                "output_bytes": out_size,
+            }))?
+        );
+    } else {
+        println!(
+            "Concatenated {} file(s) → {} ({:.2} MB)",
+            files.len(),
+            output.display(),
+            out_size as f64 / 1024.0 / 1024.0
+        );
+    }
     Ok(())
 }
 
-fn handle_mute(input: &Path, output: Option<&Path>, recursive: bool, backup: bool) -> Result<()> {
+fn handle_mute(
+    input: &Path,
+    output: Option<&Path>,
+    recursive: bool,
+    backup: bool,
+    json_mode: bool,
+) -> Result<()> {
     let is_video = |p: &Path| {
         p.extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -771,17 +1144,32 @@ fn handle_mute(input: &Path, output: Option<&Path>, recursive: bool, backup: boo
     let files = collect_files_matching(input, recursive, is_video)
         .context("Failed to collect video files")?;
     if files.is_empty() {
-        println!("No supported video files found.");
+        if json_mode {
+            println!("[]");
+        } else {
+            println!("No supported video files found.");
+        }
         return Ok(());
     }
 
+    let mut out_items = Vec::new();
     for f in &files {
         let out = resolve_output(f, input, output);
         if backup && out.exists() {
             create_backup(&out)?;
         }
         mute_video(f, &out)?;
-        println!("  ✓ Muted {} → {}", f.display(), out.display());
+        if json_mode {
+            out_items.push(json!({
+                "input": f.display().to_string(),
+                "output": out.display().to_string(),
+            }));
+        } else {
+            println!("  ✓ Muted {} → {}", f.display(), out.display());
+        }
+    }
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&out_items)?);
     }
     Ok(())
 }
@@ -792,6 +1180,7 @@ fn handle_crop(
     recursive: bool,
     backup: bool,
     dry_run: bool,
+    json_mode: bool,
     opts: &CropOptions,
 ) -> Result<()> {
     let files = collect_files_matching(input, recursive, |p| {
@@ -802,15 +1191,30 @@ fn handle_crop(
     .context("Failed to collect image files")?;
 
     if files.is_empty() {
-        println!("No supported image files found.");
+        if json_mode {
+            println!("{}", serde_json::to_string_pretty(&Report::new().to_json())?);
+        } else {
+            println!("No supported image files found.");
+        }
         return Ok(());
     }
 
     if dry_run {
-        println!("[dry-run] Would crop {} file(s):", files.len());
-        for f in &files {
-            let out = resolve_output(f, input, output);
-            println!("  {} → {}", f.display(), out.display());
+        if json_mode {
+            let plan: Vec<_> = files
+                .iter()
+                .map(|f| {
+                    let out = resolve_output(f, input, output);
+                    json!({"input": f.display().to_string(), "output": out.display().to_string()})
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&json!({"dry_run": true, "files": plan}))?);
+        } else {
+            println!("[dry-run] Would crop {} file(s):", files.len());
+            for f in &files {
+                let out = resolve_output(f, input, output);
+                println!("  {} → {}", f.display(), out.display());
+            }
         }
         return Ok(());
     }
@@ -833,6 +1237,7 @@ fn handle_crop(
             write_file(&output_path, &cropped)?;
             Ok(FileResult {
                 path: input_path.clone(),
+                output_path: Some(output_path.clone()),
                 original_size: orig,
                 compressed_size: out_len,
                 skipped: false,
@@ -844,6 +1249,7 @@ fn handle_crop(
             Ok(res) => report.lock().unwrap().add(res),
             Err(e) => report.lock().unwrap().add(FileResult {
                 path: input_path.clone(),
+                output_path: None,
                 original_size: 0,
                 compressed_size: 0,
                 skipped: false,
@@ -852,7 +1258,12 @@ fn handle_crop(
         }
     });
 
-    report.lock().unwrap().print_summary();
+    let rep = report.lock().unwrap();
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&rep.to_json())?);
+    } else {
+        rep.print_summary();
+    }
     Ok(())
 }
 
@@ -863,6 +1274,7 @@ fn handle_pdf(
     width: Option<u32>,
     height: Option<u32>,
     recursive: bool,
+    json_mode: bool,
 ) -> Result<()> {
     let mut images = Vec::new();
     for item in inputs {
@@ -888,11 +1300,22 @@ fn handle_pdf(
 
     let pages = images_to_pdf(&images, output, quality, width, height)?;
     let size = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
-    println!(
-        "Created PDF {} with {} page(s) ({:.2} MB)",
-        output.display(),
-        pages,
-        size as f64 / 1024.0 / 1024.0
-    );
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "output": output.display().to_string(),
+                "pages": pages,
+                "output_bytes": size,
+            }))?
+        );
+    } else {
+        println!(
+            "Created PDF {} with {} page(s) ({:.2} MB)",
+            output.display(),
+            pages,
+            size as f64 / 1024.0 / 1024.0
+        );
+    }
     Ok(())
 }

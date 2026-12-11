@@ -284,6 +284,7 @@ completions <SHELL>          # Generate shell completion script (zsh, bash, fish
 
 ```rust
 -v, --verbose    # Enable debug logging
+--json           # Machine-readable JSON output (disables progress bars)
 ```
 
 ### StripMode Interpretation

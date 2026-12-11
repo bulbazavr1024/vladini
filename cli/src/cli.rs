@@ -5,7 +5,7 @@ use clap_complete::Shell;
 
 use crate::config::{Preset, ProcessingConfig, StripMode, parse_byte_size};
 
-/// CLI tool for image/video compression, conversion, and metadata management
+/// CLI tool for image/video compression, conversion, documents, and AI-agent workflows
 #[derive(Debug, Parser)]
 #[command(name = "vladini", version, about)]
 pub struct Cli {
@@ -15,6 +15,10 @@ pub struct Cli {
     /// Verbose output
     #[arg(short, long, global = true)]
     pub verbose: bool,
+
+    /// Machine-readable JSON output (disables progress bars and prose summaries)
+    #[arg(long, global = true)]
+    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -182,10 +186,6 @@ pub enum Command {
         /// Process directories recursively
         #[arg(short, long)]
         recursive: bool,
-
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Extract frames from videos (mp4, mov, mkv, webm, avi, ...) to images
@@ -417,6 +417,140 @@ pub enum Command {
         #[arg(long, value_parser = parse_byte_size)]
         max_size: Option<u64>,
     },
+
+    /// Generate a contact-sheet grid of video frames with timestamps (ideal for AI agents)
+    Storyboard {
+        /// Input video file
+        input: PathBuf,
+
+        /// Output contact-sheet image path (e.g. sheet.jpg or sheet.png)
+        output: PathBuf,
+
+        /// Number of columns in the grid (default: 4)
+        #[arg(long, default_value_t = 4)]
+        cols: u32,
+
+        /// Number of rows in the grid (default: 4)
+        #[arg(long, default_value_t = 4)]
+        rows: u32,
+
+        /// Width of each thumbnail tile in pixels (default: 320)
+        #[arg(long, default_value_t = 320)]
+        width: u32,
+
+        /// Start position in the video, e.g. 0:10
+        #[arg(long)]
+        start: Option<String>,
+
+        /// End position in the video, e.g. 2:00
+        #[arg(long)]
+        end: Option<String>,
+    },
+
+    /// Visual pixel diff between two images (returns changed %, bounding box, and optional diff image)
+    Diff {
+        /// Baseline ("before") image
+        before: PathBuf,
+
+        /// Updated ("after") image
+        after: PathBuf,
+
+        /// Optional path to write visual diff image highlighting changes in red
+        output: Option<PathBuf>,
+
+        /// Per-channel pixel difference threshold 0-255 (default: 10)
+        #[arg(long, default_value_t = 10)]
+        threshold: u8,
+    },
+
+    /// Convert documents (docx, xlsx, pptx, html, pdf) to clean Markdown, CSV, or plain text
+    Doc {
+        /// Input document path (.docx, .xlsx, .pptx, .html, .htm, .pdf)
+        input: PathBuf,
+
+        /// Output format: md (default), csv (xlsx only), or txt
+        #[arg(long, default_value = "md")]
+        format: String,
+
+        /// Optional output file path (defaults to stdout)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Extract text from an image using Tesseract OCR
+    Ocr {
+        /// Input image file
+        input: PathBuf,
+
+        /// Tesseract language(s), e.g. eng or eng+rus (default: eng)
+        #[arg(short, long, default_value = "eng")]
+        lang: String,
+
+        /// Page segmentation mode (Tesseract --psm)
+        #[arg(long)]
+        psm: Option<u8>,
+    },
+
+    /// Transcribe audio or video to text/SRT/VTT/JSON via ffmpeg + whisper-cli
+    Transcribe {
+        /// Input audio or video file
+        input: PathBuf,
+
+        /// Path to ggml whisper model (.bin); defaults to $WHISPER_MODEL or auto-discovered model
+        #[arg(short, long)]
+        model: Option<PathBuf>,
+
+        /// Language code, e.g. auto, en, ru (default: auto)
+        #[arg(short, long, default_value = "auto")]
+        lang: String,
+
+        /// Output format: txt (default), srt, vtt, json
+        #[arg(short, long, default_value = "txt")]
+        format: String,
+
+        /// Optional output file path (defaults to stdout)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Find exact duplicates (SHA-256) or visually similar images (--visual dHash)
+    Dedupe {
+        /// Directory to scan
+        input: PathBuf,
+
+        /// Scan subdirectories recursively
+        #[arg(short, long)]
+        recursive: bool,
+
+        /// Compare images visually using 64-bit perceptual dHash instead of exact SHA-256
+        #[arg(long)]
+        visual: bool,
+
+        /// Max Hamming distance (0-64) for --visual matches (default: 6)
+        #[arg(long, default_value_t = 6)]
+        threshold: u32,
+    },
+
+    /// Show SHA-256 hash, byte size, and real MIME type (detected by magic bytes)
+    Hash {
+        /// One or more files to inspect
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+    },
+
+    /// Print or install the vladini SKILL.md guide for AI agents (Claude, Codex, Antigravity)
+    Skill {
+        /// Install SKILL.md to ~/.agents/skills/vladini/SKILL.md (or custom dir)
+        #[arg(long)]
+        install: bool,
+
+        /// Custom target directory for --install
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+
+    /// Run vladini as a stdio MCP (Model Context Protocol) server for AI agents
+    Mcp,
 
     /// Check for updates or self-update vladini from GitHub Releases
     Update {

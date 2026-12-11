@@ -1,8 +1,11 @@
 use std::path::PathBuf;
 
+use serde_json::{Value, json};
+
 /// Result of processing a single file.
 pub struct FileResult {
     pub path: PathBuf,
+    pub output_path: Option<PathBuf>,
     pub original_size: u64,
     pub compressed_size: u64,
     pub skipped: bool,
@@ -54,8 +57,40 @@ impl Report {
         self.results.iter().filter(|r| r.error.is_none() && !r.skipped).count()
     }
 
+    pub fn skipped_count(&self) -> usize {
+        self.results.iter().filter(|r| r.skipped).count()
+    }
+
     pub fn error_count(&self) -> usize {
         self.results.iter().filter(|r| r.error.is_some()).count()
+    }
+
+    pub fn to_json(&self) -> Value {
+        let files: Vec<Value> = self
+            .results
+            .iter()
+            .map(|r| {
+                json!({
+                    "input": r.path.display().to_string(),
+                    "output": r.output_path.as_ref().map(|p| p.display().to_string()),
+                    "original_bytes": r.original_size,
+                    "output_bytes": r.compressed_size,
+                    "savings_pct": (r.savings_pct() * 10.0).round() / 10.0,
+                    "skipped": r.skipped,
+                    "error": r.error,
+                })
+            })
+            .collect();
+
+        json!({
+            "processed": self.success_count(),
+            "skipped": self.skipped_count(),
+            "errors": self.error_count(),
+            "total_original_bytes": self.total_original(),
+            "total_output_bytes": self.total_compressed(),
+            "total_savings_pct": (self.total_savings_pct() * 10.0).round() / 10.0,
+            "files": files,
+        })
     }
 
     pub fn print_summary(&self) {
@@ -63,7 +98,7 @@ impl Report {
         println!(
             "Files processed: {} | Skipped: {} | Errors: {}",
             self.success_count(),
-            self.results.iter().filter(|r| r.skipped).count(),
+            self.skipped_count(),
             self.error_count()
         );
 

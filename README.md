@@ -38,8 +38,10 @@ vladini/
 - **Convert**: Transform between image formats (PNG ↔ JPG ↔ WebP → AVIF, plus HEIC/HEIF input), or convert audio/video (e.g. `--to mp3`, `--to mp4`, GIF) via ffmpeg. Supports presets, resizing (`--no-upscale`), `--max-size`, trimming (`--start/--end`), `--mute`, `--speed-rate`, audio bitrate (`-b`), `--dry-run`, `--delete-source`, and parallel jobs (`-j`)
 - **Trim / Concat / Mute**: Fast lossless stream-copy video/audio trimming (`vladini trim`), concatenation (`vladini concat`), and audio removal (`vladini mute`)
 - **Crop / Strip / Pdf / Favicon / Paste**: Center aspect-ratio crop & auto-trim borders (`vladini crop`), lossless metadata stripping (`vladini strip`), multi-page image-to-PDF (`vladini pdf`), web favicon pack generator (`vladini favicon`), and clipboard-to-compressed-image (`vladini paste`)
-- **Inspect**: View detailed metadata for all media formats (native + `ffprobe`), with `--json` output
-- **Extract**: Extract video frames (MP4, MOV, MKV, WebM, AVI, ...) to PNG/JPG/WebP with optional `--start/--end`
+- **Inspect**: View detailed metadata for all media formats (native + `ffprobe`), with global `--json` output across all commands
+- **Extract / Storyboard / Diff**: Extract video frames (`vladini extract`), render a timestamped video contact sheet (`vladini storyboard`), and run pixel visual UI diffs (`vladini diff`)
+- **Documents / OCR / Speech**: Read `.docx`/`.xlsx`/`.pptx`/`.html`/`.pdf` as Markdown/CSV (`vladini doc`), OCR images via Tesseract (`vladini ocr`), transcribe audio/video via `whisper-cli` (`vladini transcribe`)
+- **Files & Agent Integration**: Exact & visual perceptual dedupe (`vladini dedupe`), SHA-256 + magic-byte MIME (`vladini hash`), installable `SKILL.md` (`vladini skill --install`), and built-in stdio MCP server (`vladini mcp`)
 - **Update & Completions**: Self-update from GitHub Releases (`vladini update`) and shell completions (`vladini completions zsh`)
 
 ## Quick Start
@@ -255,6 +257,13 @@ This is a personal project, but suggestions are welcome.
 - Check ffmpeg: `brew install ffmpeg` (macOS)
 
 ## Changelog
+
+### v0.5.0 (2026-12-11)
+- Added global `--json` flag across all commands (auto-hides progress bars in non-TTY / JSON mode)
+- Added `vladini mcp` (built-in stdio JSON-RPC 2.0 MCP server with 10 typed tools) and `vladini skill [--install]`
+- Added `vladini storyboard` (timestamped video contact sheets) and `vladini diff` (visual pixel diff + bounding box)
+- Added `vladini doc` (`.docx`, `.xlsx`, `.pptx`, `.html`, `.pdf` → Markdown/CSV)
+- Added `vladini ocr` (`tesseract`), `vladini transcribe` (`ffmpeg` + `whisper-cli`), `vladini dedupe` (SHA-256 & perceptual `dHash`), and `vladini hash` (SHA-256 + magic-byte MIME)
 
 ### v0.4.0 (2026-12-11)
 - Added video/audio tools: `trim` (lossless stream-copy by default), `concat`, `mute`, plus `--mute` and `--speed-rate` in `compress` and `convert`
