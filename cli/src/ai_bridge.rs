@@ -201,3 +201,98 @@ pub fn transcribe_media(
     let _ = fs::remove_dir_all(&temp_dir);
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocr_and_transcribe_error_guards() {
+        assert!(ocr_image(Path::new("/nonexistent/file.png"), "eng", None).is_err());
+        assert!(transcribe_media(Path::new("/nonexistent/audio.mp3"), None, "auto", "txt").is_err());
+    }
+
+    #[test]
+    fn ocr_reads_synthetic_digits_when_tesseract_installed() {
+        if Command::new("tesseract").arg("--version").output().is_err() {
+            eprintln!("skipped: tesseract not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vladini_ocr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Render bold high-contrast digits "2026" on white background using 8x scaled 5x7 pixels
+        let mut img = image::RgbaImage::from_pixel(320, 120, image::Rgba([255, 255, 255, 255]));
+        let glyphs: [[u8; 7]; 4] = [
+            [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111], // 2
+            [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110], // 0
+            [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111], // 2
+            [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110], // 6
+        ];
+        let scale = 8u32;
+        for (idx, rows) in glyphs.iter().enumerate() {
+            let ox = 40 + (idx as u32) * 60;
+            let oy = 32;
+            for (ry, bits) in rows.iter().enumerate() {
+                for rx in 0..5u32 {
+                    if (bits >> (4 - rx)) & 1 == 1 {
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                img.put_pixel(
+                                    ox + rx * scale + sx,
+                                    oy + (ry as u32) * scale + sy,
+                                    image::Rgba([0, 0, 0, 255]),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let img_path = dir.join("digits.png");
+        image::DynamicImage::ImageRgba8(img).save(&img_path).unwrap();
+
+        let text = ocr_image(&img_path, "eng", Some(7)).unwrap();
+        assert!(text.contains("2026"), "expected OCR to read '2026', got {:?}", text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transcribe_media_reads_synthesized_speech_when_whisper_ready() {
+        if !is_ffmpeg_available()
+            || find_whisper_binary().is_none()
+            || discover_whisper_model(None).is_none()
+        {
+            eprintln!("skipped: whisper-cli or ggml model not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vladini_tr_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let speech = dir.join("speech.aiff");
+        let status = Command::new("say")
+            .arg("-o")
+            .arg(&speech)
+            .arg("Hello world, this is a live transcription test.")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let txt = transcribe_media(&speech, None, "en", "txt").unwrap();
+        let lower = txt.to_ascii_lowercase();
+        assert!(
+            lower.contains("hello") && lower.contains("world") && lower.contains("test"),
+            "unexpected transcript: {:?}",
+            txt
+        );
+
+        let srt = transcribe_media(&speech, None, "en", "srt").unwrap();
+        assert!(srt.contains("-->"), "expected SRT timestamps, got {:?}", srt);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

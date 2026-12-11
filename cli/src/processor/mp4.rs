@@ -442,3 +442,78 @@ fn compress_mp4_with_ffmpeg(
 
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_video_kbps_calculations_and_edge_cases() {
+        assert_eq!(target_video_kbps(1_000_000, 0.0, 128), None);
+        assert_eq!(target_video_kbps(1_000_000, -5.0, 128), None);
+        assert_eq!(target_video_kbps(1_000_000, f64::NAN, 128), None);
+        // 10 MB over 100 seconds -> ~760 kbps total - 128 kbps audio = 632 kbps video
+        let kbps = target_video_kbps(10_000_000, 100.0, 128).unwrap();
+        assert!((620..=640).contains(&kbps), "got {}", kbps);
+        // Very tight budget clamps to 100 kbps floor
+        assert_eq!(target_video_kbps(1000, 60.0, 128), Some(100));
+    }
+
+    #[test]
+    fn mp4_processor_resize_mute_and_speed_rate() {
+        if !is_ffmpeg_available() {
+            eprintln!("skipped: ffmpeg not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vladini_mp4_proc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("in.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-nostdin", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=s=128x96:d=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                "-c:v", "libx264", "-c:a", "aac",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let input_bytes = std::fs::read(&src).unwrap();
+        let out_bytes = Mp4Processor
+            .process(
+                &input_bytes,
+                &ProcessingConfig {
+                    resize_width: Some(64),
+                    mute: true,
+                    speed_rate: Some(2.0),
+                    speed: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let out_path = dir.join("out.mp4");
+        std::fs::write(&out_path, &out_bytes).unwrap();
+
+        let probe_streams = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=codec_type,width", "-of", "csv=p=0"])
+            .arg(&out_path)
+            .output()
+            .unwrap();
+        let info = String::from_utf8_lossy(&probe_streams.stdout);
+        assert_eq!(info.trim(), "video,64");
+
+        let probe_dur = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+            .arg(&out_path)
+            .output()
+            .unwrap();
+        let dur: f64 = String::from_utf8_lossy(&probe_dur.stdout).trim().parse().unwrap();
+        assert!(dur < 1.35, "expected ~1s after 2x speed-rate, got {}s", dur);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

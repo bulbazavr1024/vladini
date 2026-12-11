@@ -506,4 +506,73 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn crop_edge_cases_solid_border_uniform_and_manual_rect() {
+        assert_eq!(parse_aspect_ratio("16:9").unwrap(), (16, 9));
+        assert_eq!(parse_aspect_ratio("4/3").unwrap(), (4, 3));
+        assert!(parse_aspect_ratio("0:9").is_err());
+        assert!(parse_aspect_ratio("bad").is_err());
+
+        // Solid white border around a 12x8 black box
+        let mut solid = image::RgbaImage::from_pixel(40, 30, image::Rgba([255, 255, 255, 255]));
+        for y in 5..13 {
+            for x in 10..22 {
+                solid.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+        assert_eq!(auto_trim(&DynamicImage::ImageRgba8(solid), 5).dimensions(), (12, 8));
+
+        // Completely uniform image must not panic or collapse to 0x0
+        let uniform = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            20,
+            20,
+            image::Rgba([128, 128, 128, 255]),
+        ));
+        assert_eq!(auto_trim(&uniform, 10).dimensions(), (20, 20));
+
+        // Manual crop + out-of-bounds guard + empty options guard
+        let manual = apply_crop(
+            uniform.clone(),
+            &CropOptions {
+                aspect: None,
+                trim: false,
+                tolerance: 10,
+                x: Some(5),
+                y: Some(5),
+                width: Some(10),
+                height: Some(8),
+            },
+        )
+        .unwrap();
+        assert_eq!(manual.dimensions(), (10, 8));
+
+        assert!(apply_crop(
+            uniform.clone(),
+            &CropOptions {
+                aspect: None,
+                trim: false,
+                tolerance: 10,
+                x: Some(50),
+                y: None,
+                width: None,
+                height: None,
+            },
+        )
+        .is_err());
+
+        assert!(apply_crop(
+            uniform,
+            &CropOptions {
+                aspect: None,
+                trim: false,
+                tolerance: 10,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
+            },
+        )
+        .is_err());
+    }
 }

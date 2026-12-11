@@ -437,7 +437,8 @@ fn draw_timestamp_badge(canvas: &mut RgbaImage, ox: u32, oy: u32, tw: u32, th: u
     let gap = scale;
     let pad_x = 4 * scale;
     let pad_y = 3 * scale;
-    let text_w = (label.len() as u32) * (char_w + gap) - gap;
+    let text_w = (label.len() as u32) * (char_w + gap).saturating_sub(0);
+    let text_w = text_w.saturating_sub(gap);
     let box_w = text_w + pad_x * 2;
     let box_h = char_h + pad_y * 2;
 
@@ -513,6 +514,31 @@ mod tests {
         assert_eq!(rep.changed_pixels, 100);
         assert_eq!(rep.bounding_box, Some([15, 10, 10, 10]));
         assert!(diff_p.is_file());
+
+        // Identical images -> 0 changed pixels, no bbox, JSON identical: true
+        let same = visual_diff(&p1, &p1, None, 10).unwrap();
+        assert_eq!(same.changed_pixels, 0);
+        assert_eq!(same.bounding_box, None);
+        assert_eq!(same.to_json()["identical"], true);
+
+        // Threshold filters minor differences
+        let p_slight = dir.join("slight.png");
+        let slight = RgbaImage::from_pixel(50, 40, Rgba([105, 100, 100, 255]));
+        DynamicImage::ImageRgba8(slight).save(&p_slight).unwrap();
+        assert_eq!(visual_diff(&p1, &p_slight, None, 10).unwrap().changed_pixels, 0);
+        assert_eq!(visual_diff(&p1, &p_slight, None, 2).unwrap().changed_pixels, 2000);
+
+        // Mismatched dimensions flag size_mismatch
+        let p_big = dir.join("big.png");
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(60, 40, Rgba([100, 100, 100, 255])))
+            .save(&p_big)
+            .unwrap();
+        let mismatch = visual_diff(&p1, &p_big, None, 10).unwrap();
+        assert!(mismatch.size_mismatch);
+        assert_eq!(mismatch.changed_pixels, 400);
+
+        // Storyboard invalid args
+        assert!(generate_storyboard(&p1, &dir.join("s.jpg"), 0, 2, 160, None, None).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

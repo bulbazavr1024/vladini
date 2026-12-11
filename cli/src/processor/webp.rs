@@ -252,3 +252,42 @@ fn strip_webp_metadata(input: &[u8], strip_mode: StripMode) -> Result<Vec<u8>, P
 
     Ok(output)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webp_processor_and_metadata_strip_work() {
+        let img = image::RgbaImage::from_pixel(40, 40, image::Rgba([20, 150, 90, 255]));
+        let enc = webp::Encoder::from_rgba(img.as_raw(), 40, 40).encode(90.0);
+        let mut with_exif = enc.to_vec();
+        // Append an EXIF chunk ("EXIF" + len + payload) and fix RIFF container length
+        let exif_data = b"EXIF_SECRET_DATA";
+        with_exif.extend_from_slice(b"EXIF");
+        with_exif.extend_from_slice(&(exif_data.len() as u32).to_le_bytes());
+        with_exif.extend_from_slice(exif_data);
+        let riff_len = (with_exif.len() - 8) as u32;
+        with_exif[4..8].copy_from_slice(&riff_len.to_le_bytes());
+
+        let stripped = strip_webp_metadata(&with_exif, StripMode::All).unwrap();
+        assert!(!stripped.windows(b"EXIF_SECRET".len()).any(|w| w == b"EXIF_SECRET"));
+        assert_eq!(
+            u32::from_le_bytes([stripped[4], stripped[5], stripped[6], stripped[7]]) as usize,
+            stripped.len() - 8
+        );
+
+        let processed = WebpProcessor
+            .process(
+                &stripped,
+                &ProcessingConfig {
+                    quality: 75,
+                    resize_width: Some(20),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let decoded = image::load_from_memory_with_format(&processed, image::ImageFormat::WebP).unwrap();
+        assert_eq!(decoded.dimensions(), (20, 20));
+    }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "vladini"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "CLI tool for compression, format conversion, and metadata stripping of images, audio, and video files"
 license = "GPL-3.0-or-later"

@@ -220,15 +220,24 @@ fn read_docx(path: &Path) -> Result<String, ProcessingError> {
                 }
             }
             (Some(tp), _) => {
-                // Guard against <w:pPr>, <w:pStyle>, etc.
+                // Guard against <w:pPr>, <w:pStyle>, and self-closing <w:p/>
                 let after = tp + 4;
                 let next_ch = body[after..].chars().next();
                 if !matches!(next_ch, Some('>') | Some(' ') | Some('/')) {
                     pos = after;
                     continue;
                 }
-                if let Some(end_rel) = body[tp..].find("</w:p>") {
-                    let p_xml = &body[tp..tp + end_rel + 6];
+                let Some(gt_rel) = body[after..].find('>') else {
+                    break;
+                };
+                let open_end = after + gt_rel;
+                if body[tp..=open_end].ends_with("/>") {
+                    pos = open_end + 1;
+                    continue;
+                }
+                if let Some(end_rel) = body[open_end + 1..].find("</w:p>") {
+                    let p_end = open_end + 1 + end_rel + 6;
+                    let p_xml = &body[tp..p_end];
                     let text = collect_xml_text_tags(p_xml, "w:t");
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
@@ -240,9 +249,9 @@ fn read_docx(path: &Path) -> Result<String, ProcessingError> {
                             lines.push(trimmed.to_string());
                         }
                     }
-                    pos = tp + end_rel + 6;
+                    pos = p_end;
                 } else {
-                    pos = after;
+                    pos = open_end + 1;
                 }
             }
         }
@@ -673,8 +682,17 @@ fn read_pdf_text(path: &Path) -> Result<String, ProcessingError> {
             break;
         };
         let stream_data = &bytes[data_start..data_start + end_rel];
-        let header_start = s_pos.saturating_sub(256);
+        let header_start = s_pos.saturating_sub(512);
         let header = &bytes[header_start..s_pos];
+        // Skip binary image XObjects (JPEG/JP2/etc.) so raw image bytes are never parsed as text
+        if find_bytes(header, b"/Subtype /Image").is_some()
+            || find_bytes(header, b"/Subtype/Image").is_some()
+            || find_bytes(header, b"/DCTDecode").is_some()
+            || find_bytes(header, b"/JPXDecode").is_some()
+        {
+            pos = data_start + end_rel + 9;
+            continue;
+        }
         let is_flate = find_bytes(header, b"FlateDecode").is_some();
 
         let decoded: Vec<u8> = if is_flate {
@@ -707,66 +725,101 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn extract_pdf_text_operators(stream: &[u8]) -> String {
     let text = String::from_utf8_lossy(stream);
     let mut out = String::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
+    let mut search_pos = 0;
 
-    while i < bytes.len() {
-        if bytes[i] == b'(' {
-            // Read PDF literal string (...) handling escapes
-            i += 1;
-            let mut depth = 1usize;
-            let mut lit = String::new();
-            while i < bytes.len() && depth > 0 {
-                match bytes[i] {
-                    b'\\' if i + 1 < bytes.len() => {
-                        i += 1;
-                        match bytes[i] {
-                            b'n' => lit.push('\n'),
-                            b'r' => lit.push('\r'),
-                            b't' => lit.push('\t'),
-                            other => lit.push(other as char),
-                        }
-                        i += 1;
-                    }
-                    b'(' => {
-                        depth += 1;
-                        lit.push('(');
-                        i += 1;
-                    }
-                    b')' => {
-                        depth -= 1;
-                        if depth > 0 {
-                            lit.push(')');
-                        }
-                        i += 1;
-                    }
-                    other => {
-                        if other >= 0x20 || other == b'\n' || other == b'\t' {
-                            lit.push(other as char);
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            // Check if followed by Tj or inside a TJ array
-            let rest = text[i..].trim_start();
-            if rest.starts_with("Tj")
-                || rest.starts_with('\'')
-                || rest.starts_with('"')
-                || rest.contains("] TJ")
-                || rest.contains("]TJ")
-            {
-                out.push_str(&lit);
-                if rest.starts_with("Tj") || rest.starts_with('\'') {
-                    out.push('\n');
-                }
-            }
+    // Only parse text operators inside PDF `BT ... ET` text objects
+    while let Some(bt_rel) = text[search_pos..].find("BT") {
+        let bt_pos = search_pos + bt_rel;
+        let before_ok = bt_pos == 0 || text.as_bytes()[bt_pos - 1].is_ascii_whitespace();
+        let after_bt = bt_pos + 2;
+        let after_ok = after_bt >= text.len() || text.as_bytes()[after_bt].is_ascii_whitespace();
+        if !before_ok || !after_ok {
+            search_pos = after_bt;
             continue;
         }
-        i += 1;
+        let Some(et_rel) = text[after_bt..].find("ET") else {
+            break;
+        };
+        let block = &text[after_bt..after_bt + et_rel];
+        parse_bt_block(block, &mut out);
+        search_pos = after_bt + et_rel + 2;
     }
 
     out.trim().to_string()
+}
+
+fn parse_bt_block(block: &str, out: &mut String) {
+    let bytes = block.as_bytes();
+    let mut i = 0;
+    let mut in_array = false;
+    let mut array_buf = String::new();
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                in_array = true;
+                array_buf.clear();
+                i += 1;
+            }
+            b']' if in_array => {
+                in_array = false;
+                i += 1;
+                let rest = block[i..].trim_start();
+                if rest.starts_with("TJ") && !array_buf.is_empty() {
+                    out.push_str(&array_buf);
+                    out.push('\n');
+                }
+                array_buf.clear();
+            }
+            b'(' => {
+                i += 1;
+                let mut depth = 1usize;
+                let mut lit = String::new();
+                while i < bytes.len() && depth > 0 {
+                    match bytes[i] {
+                        b'\\' if i + 1 < bytes.len() => {
+                            i += 1;
+                            match bytes[i] {
+                                b'n' => lit.push('\n'),
+                                b'r' => lit.push('\r'),
+                                b't' => lit.push('\t'),
+                                other => lit.push(other as char),
+                            }
+                            i += 1;
+                        }
+                        b'(' => {
+                            depth += 1;
+                            lit.push('(');
+                            i += 1;
+                        }
+                        b')' => {
+                            depth -= 1;
+                            if depth > 0 {
+                                lit.push(')');
+                            }
+                            i += 1;
+                        }
+                        other => {
+                            if other >= 0x20 || other == b'\n' || other == b'\t' {
+                                lit.push(other as char);
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                if in_array {
+                    array_buf.push_str(&lit);
+                } else {
+                    let rest = block[i..].trim_start();
+                    if rest.starts_with("Tj") || rest.starts_with('\'') || rest.starts_with('"') {
+                        out.push_str(&lit);
+                        out.push('\n');
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -847,6 +900,97 @@ mod tests {
         let slides = read_document(&pptx, "md").unwrap();
         assert!(slides.contains("## Slide 1"));
         assert!(slides.contains("Slide One Heading"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn docx_tables_self_closing_p_xlsx_sparse_pptx_numeric_and_pdf_streams() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+
+        let dir = std::env::temp_dir().join(format!("vladini_doc_edge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // .docx with self-closing <w:p/>, bullet list, table, and entities
+        let docx = dir.join("rich.docx");
+        {
+            let mut z = zip::ZipWriter::new(File::create(&docx).unwrap());
+            z.start_file("word/document.xml", SimpleFileOptions::default()).unwrap();
+            z.write_all(br#"<w:document><w:body>
+                <w:p/>
+                <w:p><w:pPr><w:numPr/></w:pPr><w:r><w:t>Bullet &amp; Item</w:t></w:r></w:p>
+                <w:tbl>
+                  <w:tr><w:tc><w:p><w:r><w:t>ColA</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>ColB</w:t></w:r></w:p></w:tc></w:tr>
+                  <w:tr><w:tc><w:p><w:r><w:t>V1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>V2</w:t></w:r></w:p></w:tc></w:tr>
+                </w:tbl>
+            </w:body></w:document>"#).unwrap();
+            z.finish().unwrap();
+        }
+        let md = read_document(&docx, "md").unwrap();
+        assert!(md.contains("- Bullet & Item"), "got: {}", md);
+        assert!(md.contains("| ColA | ColB |"), "got: {}", md);
+        assert!(md.contains("| V1 | V2 |"), "got: {}", md);
+
+        // .xlsx with sparse columns (A1, C1), inlineStr, boolean, and CSV comma quoting
+        let xlsx = dir.join("sparse.xlsx");
+        {
+            let mut z = zip::ZipWriter::new(File::create(&xlsx).unwrap());
+            z.start_file("xl/workbook.xml", SimpleFileOptions::default()).unwrap();
+            z.write_all(br#"<workbook><sheets><sheet name="Data" sheetId="1"/></sheets></workbook>"#).unwrap();
+            z.start_file("xl/worksheets/sheet1.xml", SimpleFileOptions::default()).unwrap();
+            z.write_all(br#"<worksheet><sheetData>
+                <row r="1">
+                  <c r="A1" t="inlineStr"><is><t>Hello, World</t></is></c>
+                  <c r="C1" t="b"><v>1</v></c>
+                </row>
+            </sheetData></worksheet>"#).unwrap();
+            z.finish().unwrap();
+        }
+        let csv = read_document(&xlsx, "csv").unwrap();
+        assert_eq!(csv, "\"Hello, World\",,TRUE");
+
+        // .pptx numeric slide sort (slide2 must come before slide10)
+        let pptx = dir.join("order.pptx");
+        {
+            let mut z = zip::ZipWriter::new(File::create(&pptx).unwrap());
+            for (n, txt) in [(10, "Tenth"), (2, "Second"), (1, "First")] {
+                z.start_file(format!("ppt/slides/slide{}.xml", n), SimpleFileOptions::default()).unwrap();
+                z.write_all(format!("<p:sld><a:p><a:r><a:t>{}</a:t></a:r></a:p></p:sld>", txt).as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let slides = read_document(&pptx, "md").unwrap();
+        let i1 = slides.find("First").unwrap();
+        let i2 = slides.find("Second").unwrap();
+        let i10 = slides.find("Tenth").unwrap();
+        assert!(i1 < i2 && i2 < i10);
+
+        // .pdf with FlateDecode BT..ET (Tj + TJ) AND a /DCTDecode image stream that must be skipped
+        let pdf = dir.join("sample.pdf");
+        {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(b"BT /F1 12 Tf (Hello PDF) Tj [(Foo ) -20 (Bar)] TJ ET").unwrap();
+            let compressed = enc.finish().unwrap();
+
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length ");
+            bytes.extend_from_slice(compressed.len().to_string().as_bytes());
+            bytes.extend_from_slice(b" >>\nstream\n");
+            bytes.extend_from_slice(&compressed);
+            bytes.extend_from_slice(b"\nendstream\nendobj\n");
+            // Embedded image stream containing deceptive BT (GARBAGE) Tj ET bytes
+            bytes.extend_from_slice(b"2 0 obj\n<< /Subtype /Image /Filter /DCTDecode /Length 22 >>\nstream\nBT (IMAGE_GARBAGE) Tj ET\nendstream\nendobj\n%%EOF\n");
+            fs::write(&pdf, bytes).unwrap();
+        }
+        let pdf_txt = read_document(&pdf, "md").unwrap();
+        assert!(pdf_txt.contains("Hello PDF"), "got: {}", pdf_txt);
+        assert!(pdf_txt.contains("Foo Bar"), "got: {}", pdf_txt);
+        assert!(!pdf_txt.contains("IMAGE_GARBAGE"), "image stream leaked into text: {}", pdf_txt);
+
+        // Unsupported extension
+        assert!(read_document(&dir.join("x.xyz"), "md").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

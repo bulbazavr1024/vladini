@@ -369,8 +369,40 @@ mod tests {
     #[test]
     fn detect_mime_magic_bytes() {
         assert_eq!(detect_mime(b"\x89PNG\r\n\x1a\nxxxx", None), "image/png");
+        assert_eq!(detect_mime(&[0xFF, 0xD8, 0xFF, 0xE0], None), "image/jpeg");
+        assert_eq!(detect_mime(b"RIFF\x00\x00\x00\x00WEBP", None), "image/webp");
+        assert_eq!(detect_mime(b"GIF89a...", None), "image/gif");
+        assert_eq!(detect_mime(b"\x00\x00\x00\x1cftypavif", None), "image/avif");
+        assert_eq!(detect_mime(b"\x00\x00\x00\x18ftypheic", None), "image/heic");
+        assert_eq!(detect_mime(b"\x00\x00\x00\x18ftypisom", None), "video/mp4");
+        assert_eq!(detect_mime(b"fLaC\x00\x00", None), "audio/flac");
+        assert_eq!(detect_mime(b"OggS\x00\x00", None), "audio/ogg");
         assert_eq!(detect_mime(b"%PDF-1.4\n...", None), "application/pdf");
+        assert_eq!(
+            detect_mime(b"PK\x03\x04xxxx", Some(Path::new("report.docx"))),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(detect_mime(b"\x1F\x8B\x08\x00", None), "application/gzip");
+        assert_eq!(detect_mime(b"SQLite format 3\0", None), "application/vnd.sqlite3");
+        assert_eq!(detect_mime(b"\x00asm\x01\x00\x00\x00", None), "application/wasm");
         assert_eq!(detect_mime(b"{\"ok\":true}", None), "application/json");
+        assert_eq!(detect_mime(b"<html><body>hi</body></html>", None), "text/html");
+        assert_eq!(detect_mime(b"plain utf8 text", None), "text/plain");
+        assert_eq!(detect_mime(&[0x00, 0x01, 0x02, 0x03], None), "application/octet-stream");
+    }
+
+    #[test]
+    fn dhash_distinguishes_inverted_images() {
+        let mut grad = image::RgbaImage::new(64, 64);
+        let mut inv = image::RgbaImage::new(64, 64);
+        for (x, y, px) in grad.enumerate_pixels_mut() {
+            let v = (x * 4) as u8;
+            *px = image::Rgba([v, v, v, 255]);
+            inv.put_pixel(x, y, image::Rgba([255 - v, 255 - v, 255 - v, 255]));
+        }
+        let h1 = dhash_image(&DynamicImage::ImageRgba8(grad));
+        let h2 = dhash_image(&DynamicImage::ImageRgba8(inv));
+        assert!((h1 ^ h2).count_ones() >= 48, "expected distant hashes, dist={}", (h1 ^ h2).count_ones());
     }
 
     #[test]

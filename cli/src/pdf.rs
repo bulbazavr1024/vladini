@@ -195,6 +195,29 @@ mod tests {
         assert!(text.contains("/Count 2"));
         assert!(text.contains("/Filter /DCTDecode"));
 
+        // Verify startxref and every single xref entry points accurately to `<id> 0 obj`
+        let startxref_pos = text.rfind("startxref\n").unwrap() + "startxref\n".len();
+        let xref_offset: usize = text[startxref_pos..].lines().next().unwrap().parse().unwrap();
+        assert!(bytes[xref_offset..].starts_with(b"xref\n"));
+        let xref_section = std::str::from_utf8(&bytes[xref_offset..]).unwrap();
+        for (obj_id, line) in xref_section.lines().skip(3).take(8).enumerate() {
+            let offset: usize = line[..10].parse().unwrap();
+            let expected_header = format!("{} 0 obj\n", obj_id + 1);
+            assert!(
+                bytes[offset..].starts_with(expected_header.as_bytes()),
+                "xref offset {} for obj {} did not match header",
+                offset,
+                obj_id + 1
+            );
+        }
+
+        // Empty input list must error
+        assert!(images_to_pdf(&[], &pdf_path, 85, None, None).is_err());
+
+        // Large image page_points scales proportionally to <= 842pt
+        let (pw, ph) = page_points(2000, 1000);
+        assert!((pw - 842.0).abs() < 0.01 && (ph - 421.0).abs() < 0.01);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

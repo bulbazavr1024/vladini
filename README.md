@@ -258,6 +258,12 @@ This is a personal project, but suggestions are welcome.
 
 ## Changelog
 
+### v0.5.1 (2026-12-11)
+- Fixed `vladini strip` / `compress --no-lossy` on JPEG to strip EXIF/XMP/IPTC/COM segments losslessly without re-encoding pixels
+- Fixed `vladini doc` PDF extractor to skip binary image XObjects (`/DCTDecode`) and strictly parse `BT ... ET` text objects, and fixed `.docx` self-closing `<w:p/>` handling
+- Fixed Windows `\\?\` verbatim path handling in `vladini concat`
+- Added comprehensive unit & CLI binary integration test suite (49 tests)
+
 ### v0.5.0 (2026-12-11)
 - Added global `--json` flag across all commands (auto-hides progress bars in non-TTY / JSON mode)
 - Added `vladini mcp` (built-in stdio JSON-RPC 2.0 MCP server with 10 typed tools) and `vladini skill [--install]`

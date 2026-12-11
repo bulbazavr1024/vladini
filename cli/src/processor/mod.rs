@@ -217,4 +217,60 @@ mod tests {
             Some("scale=trunc(min(iw\\,1280)/2)*2:-2")
         );
     }
+
+    #[test]
+    fn decode_image_applies_exif_orientation_90_cw() {
+        // Encode a 40x20 JPEG and inject a minimal EXIF APP1 segment with Orientation = 6 (90° CW)
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(40, 20, image::Rgb([10, 20, 30])));
+        let mut base = Vec::new();
+        img.write_to(&mut Cursor::new(&mut base), image::ImageFormat::Jpeg).unwrap();
+
+        // Little-endian TIFF header + 1 IFD0 entry: tag 0x0112 (Orientation), type SHORT(3), count 1, value 6
+        let exif_payload: &[u8] = &[
+            b'E', b'x', b'i', b'f', 0x00, 0x00,
+            b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x01, 0x00, // 1 entry
+            0x12, 0x01, // tag 0x0112 (Orientation)
+            0x03, 0x00, // SHORT
+            0x01, 0x00, 0x00, 0x00, // count = 1
+            0x06, 0x00, 0x00, 0x00, // value = 6 (Rotate 90 CW)
+            0x00, 0x00, 0x00, 0x00, // next IFD = 0
+        ];
+        let seg_len = (exif_payload.len() + 2) as u16;
+        let mut with_exif = Vec::new();
+        with_exif.extend_from_slice(&base[0..2]); // SOI
+        with_exif.extend_from_slice(&[0xFF, 0xE1]); // APP1
+        with_exif.extend_from_slice(&seg_len.to_be_bytes());
+        with_exif.extend_from_slice(exif_payload);
+        with_exif.extend_from_slice(&base[2..]);
+
+        let decoded = decode_image(&with_exif, Some(image::ImageFormat::Jpeg)).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (20, 40));
+    }
+
+    #[test]
+    fn maybe_resize_height_and_exact_with_no_upscale() {
+        let img = DynamicImage::new_rgba8(100, 50);
+
+        let h_keep = maybe_resize(
+            img.clone(),
+            &ProcessingConfig {
+                resize_height: Some(200),
+                no_upscale: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!((h_keep.width(), h_keep.height()), (100, 50));
+
+        let both_clamp = maybe_resize(
+            img,
+            &ProcessingConfig {
+                resize_width: Some(80),
+                resize_height: Some(200),
+                no_upscale: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!((both_clamp.width(), both_clamp.height()), (80, 50));
+    }
 }

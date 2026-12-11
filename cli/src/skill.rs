@@ -52,3 +52,20 @@ pub fn install_skill(custom_dir: Option<&Path>) -> Result<PathBuf> {
         .with_context(|| format!("Failed to write {}", skill_path.display()))?;
     Ok(skill_path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_skill_writes_valid_skill_md() {
+        let dir = std::env::temp_dir().join(format!("vladini_skill_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = install_skill(Some(&dir)).unwrap();
+        assert!(path.is_file());
+        let body = fs::read_to_string(&path).unwrap();
+        assert!(body.starts_with("---\nname: vladini\n"));
+        assert!(body.contains("vladini mcp"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

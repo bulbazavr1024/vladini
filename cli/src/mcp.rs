@@ -412,6 +412,77 @@ mod tests {
         let text = call["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
 
+        // Notification without id produces None
+        assert!(handle_rpc_message(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+
+        // Unknown method -> JSON-RPC -32601
+        let bad_method = handle_rpc_message(&json!({"jsonrpc": "2.0", "id": 4, "method": "nope"})).unwrap();
+        assert_eq!(bad_method["error"]["code"], -32601);
+
+        // Unknown tool -> isError: true
+        let bad_tool = handle_rpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "nonexistent_tool", "arguments": {} }
+        }))
+        .unwrap();
+        assert_eq!(bad_tool["result"]["isError"], true);
+
+        // Test inspect_media, visual_diff, convert_media, images_to_pdf, read_document, find_duplicates via MCP
+        let p1 = dir.join("img1.png");
+        let p2 = dir.join("img2.png");
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(32, 24, image::Rgba([10, 20, 30, 255])))
+            .save(&p1)
+            .unwrap();
+        std::fs::copy(&p1, &p2).unwrap();
+
+        let insp = handle_rpc_message(&json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": { "name": "inspect_media", "arguments": { "path": p1.to_string_lossy() } }
+        })).unwrap();
+        assert_eq!(insp["result"]["isError"], false);
+        assert!(insp["result"]["content"][0]["text"].as_str().unwrap().contains("\"width\": 32"));
+
+        let diff_call = handle_rpc_message(&json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": "visual_diff", "arguments": { "before": p1.to_string_lossy(), "after": p2.to_string_lossy() } }
+        })).unwrap();
+        assert_eq!(diff_call["result"]["isError"], false);
+        assert!(diff_call["result"]["content"][0]["text"].as_str().unwrap().contains("\"identical\": true"));
+
+        let out_webp = dir.join("converted.webp");
+        let conv = handle_rpc_message(&json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": { "name": "convert_media", "arguments": { "input": p1.to_string_lossy(), "output": out_webp.to_string_lossy() } }
+        })).unwrap();
+        assert_eq!(conv["result"]["isError"], false);
+        assert!(out_webp.is_file());
+
+        let out_pdf = dir.join("pack.pdf");
+        let pdf_call = handle_rpc_message(&json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": "images_to_pdf", "arguments": { "inputs": [p1.to_string_lossy()], "output": out_pdf.to_string_lossy() } }
+        })).unwrap();
+        assert_eq!(pdf_call["result"]["isError"], false);
+        assert!(out_pdf.is_file());
+
+        let html_p = dir.join("doc.html");
+        std::fs::write(&html_p, "<h1>MCP Doc</h1><p>Works</p>").unwrap();
+        let doc_call = handle_rpc_message(&json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "read_document", "arguments": { "path": html_p.to_string_lossy() } }
+        })).unwrap();
+        assert_eq!(doc_call["result"]["isError"], false);
+        assert!(doc_call["result"]["content"][0]["text"].as_str().unwrap().contains("# MCP Doc"));
+
+        let dedupe_call = handle_rpc_message(&json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "find_duplicates", "arguments": { "dir": dir.to_string_lossy() } }
+        })).unwrap();
+        assert_eq!(dedupe_call["result"]["isError"], false);
+        assert!(dedupe_call["result"]["content"][0]["text"].as_str().unwrap().contains("\"duplicate_groups\": 1"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

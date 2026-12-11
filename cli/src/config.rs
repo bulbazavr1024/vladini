@@ -226,4 +226,44 @@ mod tests {
         assert!(parse_byte_size("-10M").is_err());
         assert!(parse_byte_size("10TB").is_err());
     }
+
+    #[test]
+    fn preset_defaults_and_explicit_overrides() {
+        assert_eq!("web".parse::<Preset>().unwrap(), Preset::Web);
+        assert_eq!("discord".parse::<Preset>().unwrap(), Preset::Discord);
+        assert_eq!("tg".parse::<Preset>().unwrap(), Preset::Telegram);
+        assert!("invalid".parse::<Preset>().is_err());
+
+        // Discord preset defaults
+        let mut cfg = ProcessingConfig::default();
+        Preset::Discord.apply(&mut cfg, false, false);
+        assert_eq!(cfg.quality, 80);
+        assert_eq!(cfg.resize_width, Some(1280));
+        assert!(cfg.no_upscale);
+        assert_eq!(cfg.max_size, Some(10 * 1024 * 1024));
+        assert_eq!(cfg.strip, StripMode::All);
+
+        // Explicit CLI overrides must win over preset defaults
+        let mut custom = ProcessingConfig {
+            quality: 95,
+            strip: StripMode::None,
+            resize_width: Some(800),
+            max_size: Some(2 * 1024 * 1024),
+            ..Default::default()
+        };
+        Preset::Telegram.apply(&mut custom, true, true);
+        assert_eq!(custom.quality, 95);
+        assert_eq!(custom.strip, StripMode::None);
+        assert_eq!(custom.resize_width, Some(800));
+        assert_eq!(custom.max_size, Some(2 * 1024 * 1024));
+        assert!(custom.no_upscale);
+    }
+
+    #[test]
+    fn strip_mode_parsing() {
+        assert_eq!("all".parse::<StripMode>().unwrap(), StripMode::All);
+        assert_eq!("SAFE".parse::<StripMode>().unwrap(), StripMode::Safe);
+        assert_eq!("none".parse::<StripMode>().unwrap(), StripMode::None);
+        assert!("bogus".parse::<StripMode>().is_err());
+    }
 }

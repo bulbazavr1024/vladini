@@ -3,7 +3,7 @@ use std::io::Cursor;
 use image::GenericImageView;
 use image::codecs::jpeg::JpegEncoder;
 
-use crate::config::ProcessingConfig;
+use crate::config::{ProcessingConfig, StripMode};
 use crate::error::ProcessingError;
 use crate::format::ImageFormat;
 use crate::processor::{ImageProcessor, decode_image, encode_within_max_size, maybe_resize};
@@ -16,6 +16,13 @@ impl ImageProcessor for JpgProcessor {
     }
 
     fn process(&self, input: &[u8], config: &ProcessingConfig) -> Result<Vec<u8>, ProcessingError> {
+        let needs_resize = config.resize_width.is_some() || config.resize_height.is_some();
+
+        // Lossless path without resize: strip APP/COM metadata segments directly without re-encoding DCT pixels
+        if config.no_lossy && !needs_resize {
+            return strip_jpeg_metadata(input, config.strip);
+        }
+
         let img = decode_image(input, Some(image::ImageFormat::Jpeg))?;
         let img = maybe_resize(img, config);
 
@@ -28,6 +35,88 @@ impl ImageProcessor for JpgProcessor {
 
         encode_within_max_size(config, |q| encode_jpeg_rgb(rgb.as_raw(), width, height, q))
     }
+}
+
+/// Losslessly strip EXIF/XMP/IPTC/Comment segments from a JPEG without decoding or re-encoding image data.
+pub fn strip_jpeg_metadata(input: &[u8], mode: StripMode) -> Result<Vec<u8>, ProcessingError> {
+    if mode == StripMode::None {
+        return Ok(input.to_vec());
+    }
+    if input.len() < 4 || input[0] != 0xFF || input[1] != 0xD8 {
+        return Err(ProcessingError::Decode("Invalid JPEG signature".to_string()));
+    }
+
+    let mut out = Vec::with_capacity(input.len());
+    out.extend_from_slice(&input[0..2]); // SOI
+
+    let mut pos = 2usize;
+    while pos + 1 < input.len() {
+        if input[pos] != 0xFF {
+            out.extend_from_slice(&input[pos..]);
+            break;
+        }
+        // Skip 0xFF fill bytes
+        while pos + 1 < input.len() && input[pos + 1] == 0xFF {
+            pos += 1;
+        }
+        if pos + 1 >= input.len() {
+            break;
+        }
+        let marker = input[pos + 1];
+
+        // SOS (0xDA): entropy-coded scan data follows verbatim until end of file
+        if marker == 0xDA {
+            out.extend_from_slice(&input[pos..]);
+            break;
+        }
+        // EOI (0xD9)
+        if marker == 0xD9 {
+            out.extend_from_slice(&input[pos..pos + 2]);
+            break;
+        }
+        // Standalone markers without length (RST0-RST7, TEM)
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            out.extend_from_slice(&input[pos..pos + 2]);
+            pos += 2;
+            continue;
+        }
+
+        if pos + 4 > input.len() {
+            out.extend_from_slice(&input[pos..]);
+            break;
+        }
+        let seg_len = u16::from_be_bytes([input[pos + 2], input[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > input.len() {
+            out.extend_from_slice(&input[pos..]);
+            break;
+        }
+
+        let seg_end = pos + 2 + seg_len;
+        let payload = &input[pos + 4..seg_end];
+
+        let drop_segment = match mode {
+            StripMode::None => false,
+            StripMode::Safe => {
+                // Keep JFIF (APP0), ICC profile (APP2), Adobe (APP14); drop EXIF/XMP/IPTC/comments
+                marker == 0xFE
+                    || marker == 0xE1
+                    || marker == 0xED
+                    || (marker >= 0xE3 && marker <= 0xEF && marker != 0xEE)
+            }
+            StripMode::All => {
+                // Keep JFIF (APP0) and Adobe color transform (APP14); drop all other APPn & COM
+                let is_adobe = marker == 0xEE && payload.starts_with(b"Adobe");
+                marker == 0xFE || ((0xE1..=0xEF).contains(&marker) && !is_adobe)
+            }
+        };
+
+        if !drop_segment {
+            out.extend_from_slice(&input[pos..seg_end]);
+        }
+        pos = seg_end;
+    }
+
+    Ok(out)
 }
 
 pub(crate) fn encode_jpeg_rgb(
@@ -203,5 +292,57 @@ fn marker_info(marker: u8) -> (&'static str, &'static str) {
         0xE3..=0xEF => ("APPn", "Application Segment"),
         0xFE => ("COM", "Comment"),
         _ => ("???", "Unknown Marker"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_jpeg_with_exif_and_comment() -> Vec<u8> {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            48,
+            48,
+            image::Rgb([80, 120, 200]),
+        ));
+        let mut base = Vec::new();
+        img.write_to(&mut Cursor::new(&mut base), image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&base[0..2]); // SOI
+        // APP1 EXIF segment
+        let exif = b"Exif\0\0FAKE_GPS_COORDS_55.75_37.61";
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(exif);
+        // COM segment
+        let com = b"SecretCameraComment";
+        out.extend_from_slice(&[0xFF, 0xFE]);
+        out.extend_from_slice(&((com.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(com);
+        out.extend_from_slice(&base[2..]);
+        out
+    }
+
+    #[test]
+    fn lossless_jpeg_strip_removes_exif_and_comments_without_inflating() {
+        let raw = make_jpeg_with_exif_and_comment();
+        let cfg = ProcessingConfig {
+            no_lossy: true,
+            strip: StripMode::All,
+            ..Default::default()
+        };
+        let stripped = JpgProcessor.process(&raw, &cfg).unwrap();
+        assert!(stripped.len() < raw.len());
+        assert!(!stripped.windows(b"FAKE_GPS".len()).any(|w| w == b"FAKE_GPS"));
+        assert!(!stripped.windows(b"SecretCamera".len()).any(|w| w == b"SecretCamera"));
+        // Output remains a valid decodable 48x48 JPEG
+        let decoded = image::load_from_memory_with_format(&stripped, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(decoded.dimensions(), (48, 48));
+
+        // StripMode::None leaves bytes intact
+        let kept = strip_jpeg_metadata(&raw, StripMode::None).unwrap();
+        assert_eq!(kept, raw);
     }
 }

@@ -311,3 +311,71 @@ fn optimize_lossless(png_data: &[u8], config: &ProcessingConfig) -> Result<Vec<u
     oxipng::optimize_from_memory(png_data, &opts)
         .map_err(|e| ProcessingError::Optimize(e.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_png_with_text_chunk() -> Vec<u8> {
+        let mut img = image::RgbaImage::new(32, 32);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([(x * 8) as u8, (y * 8) as u8, 128, 255]);
+        }
+        let mut raw = Vec::new();
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut raw), image::ImageFormat::Png)
+            .unwrap();
+        // Inject a tEXt chunk right before IEND (last 12 bytes)
+        let iend_pos = raw.len() - 12;
+        let payload = b"Author\0SecretMetadataValue";
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"tEXt");
+        chunk.extend_from_slice(payload);
+        // CRC32 over type + data
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in b"tEXt".iter().chain(payload.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        chunk.extend_from_slice(&(!crc).to_be_bytes());
+
+        let mut with_text = Vec::new();
+        with_text.extend_from_slice(&raw[..iend_pos]);
+        with_text.extend_from_slice(&chunk);
+        with_text.extend_from_slice(&raw[iend_pos..]);
+        with_text
+    }
+
+    #[test]
+    fn png_processor_strips_text_metadata_and_resizes() {
+        let raw = make_png_with_text_chunk();
+        assert!(raw.windows(b"SecretMetadata".len()).any(|w| w == b"SecretMetadata"));
+
+        let stripped = PngProcessor
+            .process(
+                &raw,
+                &ProcessingConfig {
+                    no_lossy: true,
+                    strip: StripMode::All,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!stripped.windows(b"SecretMetadata".len()).any(|w| w == b"SecretMetadata"));
+
+        let resized = PngProcessor
+            .process(
+                &raw,
+                &ProcessingConfig {
+                    resize_width: Some(16),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let decoded = image::load_from_memory_with_format(&resized, image::ImageFormat::Png).unwrap();
+        assert_eq!(decoded.dimensions(), (16, 16));
+    }
+}

@@ -166,7 +166,14 @@ pub fn concat_media(
     let mut list_body = String::new();
     for inp in inputs {
         let abs = inp.canonicalize().unwrap_or_else(|_| inp.clone());
-        let escaped = abs.to_string_lossy().replace('\'', "'\\''");
+        let raw = abs.to_string_lossy();
+        // Windows canonicalize() produces `\\?\C:\...` verbatim paths that ffmpeg concat rejects
+        let normalized = if cfg!(windows) {
+            raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/")
+        } else {
+            raw.into_owned()
+        };
+        let escaped = normalized.replace('\'', "'\\''");
         list_body.push_str(&format!("file '{}'\n", escaped));
     }
     fs::write(&list_path, &list_body).map_err(|e| ProcessingError::WriteFile {
@@ -334,6 +341,23 @@ mod tests {
             .unwrap();
         let dur: f64 = String::from_utf8_lossy(&dur_out.stdout).trim().parse().unwrap();
         assert!(dur >= 3.5, "expected ~4s merged clip, got {}s", dur);
+
+        // In-place mute overwrites safely
+        let in_place = dir.join("inplace.mp4");
+        fs::copy(&clip, &in_place).unwrap();
+        mute_video(&in_place, &in_place).unwrap();
+        let probe2 = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+            .arg(&in_place)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&probe2.stdout).trim(), "video");
+
+        // Error guards: trim without start/end, trim onto self, concat < 2 files
+        assert!(trim_media(&clip, &dir.join("bad.mp4"), None, None, false, false).is_err());
+        assert!(trim_media(&clip, &clip, Some("0.5"), None, false, false).is_err());
+        assert!(concat_media(&[clip.clone()], &dir.join("one.mp4"), false).is_err());
+        assert!(concat_media(&[clip.clone(), clip.clone()], &clip, false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
