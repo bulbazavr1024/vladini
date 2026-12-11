@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 
@@ -11,7 +11,10 @@ use vladini::cli::{Cli, Command};
 use vladini::io::{collect_files, collect_files_matching, create_backup, read_file, resolve_output, write_file};
 use vladini::report::{FileResult, Report};
 use vladini::config::{ProcessingConfig, StripMode};
-use vladini::converter::{AUDIO_EXTENSIONS, ConvertFormat, MEDIA_EXTENSIONS, convert_image, convert_media};
+use vladini::converter::{
+    AUDIO_EXTENSIONS, ConvertFormat, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, convert_image_file,
+    convert_media, is_image_extension,
+};
 use vladini::format::ImageFormat;
 use vladini::pipeline::Pipeline;
 use vladini::processor::png::{PngProcessor, inspect_png};
@@ -19,7 +22,8 @@ use vladini::processor::jpg::{JpgProcessor, inspect_jpg};
 use vladini::processor::mp3::{Mp3Processor, inspect_mp3};
 use vladini::processor::wav::{WavProcessor, inspect_wav};
 use vladini::processor::webp::{WebpProcessor, inspect_webp};
-use vladini::processor::mp4::{Mp4Processor, inspect_mp4, extract_frames_to_png};
+use vladini::processor::mp4::{Mp4Processor, inspect_mp4, extract_frames};
+use vladini::updater::run_update;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -41,9 +45,23 @@ fn main() -> Result<()> {
             dry_run,
             width,
             height,
+            no_upscale,
+            max_size,
+            jobs,
         } => {
-            let config = cli.to_config(*quality, *speed, *no_lossy, *strip, *dry_run, *backup, *width, *height);
-            handle_compress(input, output.as_deref(), *recursive, &config)
+            let config = cli.to_config(
+                *quality,
+                *speed,
+                *no_lossy,
+                *strip,
+                *dry_run,
+                *backup,
+                *width,
+                *height,
+                *no_upscale,
+                *max_size,
+            );
+            handle_compress(input, output.as_deref(), *recursive, *jobs, &config)
         }
         Command::Convert {
             input,
@@ -55,19 +73,26 @@ fn main() -> Result<()> {
             bitrate,
             width,
             height,
+            no_upscale,
+            max_size,
             start,
             end,
             jobs,
             recursive,
             backup,
+            dry_run,
+            delete_source,
         } => {
             let config = ProcessingConfig {
                 quality: *quality,
                 no_lossy: *no_lossy,
                 strip: *strip,
                 backup: *backup,
+                dry_run: *dry_run,
                 resize_width: *width,
                 resize_height: *height,
+                no_upscale: *no_upscale,
+                max_size: *max_size,
                 audio_bitrate: bitrate.clone(),
                 start: start.clone(),
                 end: end.clone(),
@@ -81,13 +106,20 @@ fn main() -> Result<()> {
                     Some(out.extension()?.to_string_lossy().into_owned())
                 })
                 .context("Pass --to FORMAT or an output file name with an extension")?;
-            handle_convert(input, output.as_deref(), &to, *recursive, *jobs, &config)
+            handle_convert(input, output.as_deref(), &to, *recursive, *jobs, *delete_source, &config)
         }
         Command::Inspect { input, recursive } => {
             handle_inspect(input, *recursive)
         }
-        Command::Extract { input, output, fps, recursive } => {
-            handle_extract(input, output, *fps, *recursive)
+        Command::Extract { input, output, fps, format, start, end, recursive } => {
+            handle_extract(input, output, *fps, format, start.as_deref(), end.as_deref(), *recursive)
+        }
+        Command::Update { check } => {
+            run_update(*check)
+        }
+        Command::Completions { shell } => {
+            clap_complete::generate(*shell, &mut Cli::command(), "vladini", &mut std::io::stdout());
+            Ok(())
         }
     }
 }
@@ -96,6 +128,7 @@ fn handle_compress(
     input: &Path,
     output: Option<&Path>,
     recursive: bool,
+    jobs: Option<usize>,
     config: &ProcessingConfig,
 ) -> Result<()> {
     // Build pipeline
@@ -137,9 +170,10 @@ fn handle_compress(
     );
 
     let report = Mutex::new(Report::new());
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs.unwrap_or(0)).build()?;
 
     // Process files in parallel
-    files.par_iter().for_each(|input_path| {
+    pool.install(|| files.par_iter().for_each(|input_path| {
         let output_path = resolve_output(input_path, input, output);
 
         let result = (|| -> std::result::Result<FileResult, anyhow::Error> {
@@ -212,7 +246,7 @@ fn handle_compress(
         }
 
         pb.inc(1);
-    });
+    }));
 
     pb.finish_with_message("Done!");
     report.lock().unwrap().print_summary();
@@ -226,9 +260,10 @@ fn handle_convert(
     target_format_str: &str,
     recursive: bool,
     jobs: Option<usize>,
+    delete_source: bool,
     config: &ProcessingConfig,
 ) -> Result<()> {
-    // png/jpg/webp go through the image encoders, everything else through ffmpeg
+    // png/jpg/webp/avif go through the image encoders, everything else through ffmpeg
     let image_format = ConvertFormat::from_str(target_format_str);
     if image_format.is_some() && (config.start.is_some() || config.end.is_some()) {
         anyhow::bail!("--start/--end only apply to audio/video targets");
@@ -240,18 +275,17 @@ fn handle_convert(
 
     // In a mixed folder, only pick up files that can become the target:
     // no cover art -> mp3, no phone clips -> jpg, no songs -> gif
-    let is_image = |ext: &str| image::ImageFormat::from_extension(ext).is_some();
     let audio_target = AUDIO_EXTENSIONS.contains(&target_ext.as_str());
-    let image_target = target_ext != "gif" && is_image(&target_ext);
+    let image_target = target_ext != "gif" && is_image_extension(&target_ext);
     let files = collect_files_matching(input, recursive, |p| {
         let Some(ext) = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()) else {
             return false;
         };
         MEDIA_EXTENSIONS.contains(&ext.as_str())
             && if audio_target {
-                !is_image(&ext)
+                !is_image_extension(&ext)
             } else if image_target {
-                is_image(&ext)
+                is_image_extension(&ext)
             } else {
                 !(target_ext == "gif" && AUDIO_EXTENSIONS.contains(&ext.as_str()))
             }
@@ -260,6 +294,32 @@ fn handle_convert(
 
     if files.is_empty() {
         println!("No supported files found.");
+        return Ok(());
+    }
+
+    // Mirrors the input tree under the output dir, same as compress
+    let outputs: Vec<PathBuf> = files
+        .iter()
+        .map(|f| resolve_output(f, input, output).with_extension(&target_ext))
+        .collect();
+    let mut output_uses: HashMap<&PathBuf, usize> = HashMap::new();
+    for out in &outputs {
+        *output_uses.entry(out).or_default() += 1;
+    }
+
+    if config.dry_run {
+        println!("[dry-run] Would convert {} file(s) to {}:", files.len(), target_ext);
+        for (src, dst) in files.iter().zip(&outputs) {
+            if src == dst {
+                println!("  [skip] {} (already {})", src.display(), target_ext);
+            } else if output_uses[dst] > 1 {
+                println!("  [conflict] {} → {}", src.display(), dst.display());
+            } else if delete_source {
+                println!("  {} → {} (and delete source)", src.display(), dst.display());
+            } else {
+                println!("  {} → {}", src.display(), dst.display());
+            }
+        }
         return Ok(());
     }
 
@@ -277,16 +337,6 @@ fn handle_convert(
 
     // 0 = rayon default (one thread per core)
     let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs.unwrap_or(0)).build()?;
-
-    // Mirrors the input tree under the output dir, same as compress
-    let outputs: Vec<PathBuf> = files
-        .iter()
-        .map(|f| resolve_output(f, input, output).with_extension(&target_ext))
-        .collect();
-    let mut output_uses: HashMap<&PathBuf, usize> = HashMap::new();
-    for out in &outputs {
-        *output_uses.entry(out).or_default() += 1;
-    }
 
     pool.install(|| files.par_iter().zip(&outputs).for_each(|(input_path, output_path)| {
         let result = (|| -> std::result::Result<FileResult, anyhow::Error> {
@@ -315,10 +365,22 @@ fn handle_convert(
                 create_backup(output_path)?;
             }
             match image_format {
-                Some(format) => write_file(output_path, &convert_image(&read_file(input_path)?, format, config)?)?,
+                Some(format) => write_file(output_path, &convert_image_file(input_path, format, config)?)?,
                 None => convert_media(input_path, output_path, config)?,
             }
             let converted_size = std::fs::metadata(output_path)?.len();
+
+            if delete_source && converted_size > 0 {
+                let same_file = match (input_path.canonicalize(), output_path.canonicalize()) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => input_path == output_path,
+                };
+                if !same_file {
+                    std::fs::remove_file(input_path).with_context(|| {
+                        format!("Converted, but failed to delete source {}", input_path.display())
+                    })?;
+                }
+            }
 
             Ok(FileResult {
                 path: input_path.clone(),
@@ -400,48 +462,62 @@ fn handle_inspect(input: &Path, recursive: bool) -> Result<()> {
     Ok(())
 }
 
-fn handle_extract(input: &Path, output: &Path, fps: f32, recursive: bool) -> Result<()> {
-    // Collect MP4 files
-    let mp4_files = if input.is_file() {
-        if !matches!(ImageFormat::from_path(input), Some(ImageFormat::Mp4)) {
-            anyhow::bail!("Frame extraction only supports MP4 files");
+fn handle_extract(
+    input: &Path,
+    output: &Path,
+    fps: f32,
+    format: &str,
+    start: Option<&str>,
+    end: Option<&str>,
+    recursive: bool,
+) -> Result<()> {
+    let is_video = |p: &Path| {
+        p.extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .is_some_and(|ext| VIDEO_EXTENSIONS.contains(&ext.as_str()))
+    };
+
+    // Collect video files
+    let video_files = if input.is_file() {
+        if !is_video(input) {
+            anyhow::bail!(
+                "Unsupported video format for frame extraction: {}",
+                input.display()
+            );
         }
         vec![input.to_path_buf()]
     } else if input.is_dir() {
-        let files = collect_files(input, recursive)
-            .context("Failed to collect input files")?;
-        let mp4s: Vec<_> = files
-            .into_iter()
-            .filter(|f| matches!(ImageFormat::from_path(f), Some(ImageFormat::Mp4)))
-            .collect();
-        if mp4s.is_empty() {
-            println!("No MP4 files found.");
+        let videos = collect_files_matching(input, recursive, is_video)
+            .context("Failed to collect input video files")?;
+        if videos.is_empty() {
+            println!("No supported video files found.");
             return Ok(());
         }
-        mp4s
+        videos
     } else {
         anyhow::bail!("Input path does not exist: {}", input.display());
     };
 
-    let total = mp4_files.len();
+    let total = video_files.len();
     let mut total_frames = 0usize;
     let mut errors = 0usize;
 
-    for (i, mp4_path) in mp4_files.iter().enumerate() {
+    for (i, video_path) in video_files.iter().enumerate() {
         println!(
-            "[{}/{}] Extracting frames from {} at {} fps...",
+            "[{}/{}] Extracting {} frames from {} at {} fps...",
             i + 1,
             total,
-            mp4_path.display(),
+            format,
+            video_path.display(),
             fps
         );
-        match extract_frames_to_png(mp4_path, output, fps) {
+        match extract_frames(video_path, output, fps, format, start, end) {
             Ok(count) => {
                 println!("  ✓ Extracted {} frames", count);
                 total_frames += count;
             }
             Err(e) => {
-                log::error!("Error extracting {}: {}", mp4_path.display(), e);
+                log::error!("Error extracting {}: {}", video_path.display(), e);
                 eprintln!("  ✗ Error: {}", e);
                 errors += 1;
             }

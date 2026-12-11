@@ -1,9 +1,9 @@
-use image::GenericImageView;
+use image::{DynamicImage, GenericImageView};
 
 use crate::config::{ProcessingConfig, StripMode};
 use crate::error::ProcessingError;
 use crate::format::ImageFormat;
-use crate::processor::{ImageProcessor, maybe_resize};
+use crate::processor::{ImageProcessor, decode_image, encode_within_max_size, maybe_resize};
 
 pub struct PngProcessor;
 
@@ -186,41 +186,52 @@ impl ImageProcessor for PngProcessor {
 
         if config.no_lossy {
             if needs_resize {
-                let resized = resize_png(input, config)?;
-                optimize_lossless(&resized, config)
+                let img = decode_image(input, Some(image::ImageFormat::Png))?;
+                let img = maybe_resize(img, config);
+                encode_lossless_png(&img, config)
             } else {
                 optimize_lossless(input, config)
             }
         } else {
-            let quantized = quantize_png(input, config)?;
-            optimize_lossless(&quantized, config)
+            let img = decode_image(input, Some(image::ImageFormat::Png))?;
+            let img = maybe_resize(img, config);
+            encode_png_image(&img, config)
         }
     }
 }
 
-/// Resize PNG without lossy quantization — decode, resize, re-encode as truecolor PNG
-fn resize_png(input: &[u8], config: &ProcessingConfig) -> Result<Vec<u8>, ProcessingError> {
-    let img = image::load_from_memory_with_format(input, image::ImageFormat::Png)
-        .map_err(|e| ProcessingError::Decode(e.to_string()))?;
+/// Encode an already-decoded (and resized) image to PNG with optional lossy quantization,
+/// oxipng optimization, and `--max-size` fitting. Shared by `compress` and `convert`.
+pub(crate) fn encode_png_image(
+    img: &DynamicImage,
+    config: &ProcessingConfig,
+) -> Result<Vec<u8>, ProcessingError> {
+    if config.no_lossy {
+        return encode_lossless_png(img, config);
+    }
 
-    let img = maybe_resize(img, config);
+    encode_within_max_size(config, |q| {
+        let quantized = quantize_dynamic_image(img, q, config.speed)?;
+        optimize_lossless(&quantized, config)
+    })
+}
 
+fn encode_lossless_png(
+    img: &DynamicImage,
+    config: &ProcessingConfig,
+) -> Result<Vec<u8>, ProcessingError> {
     let mut buf = std::io::Cursor::new(Vec::new());
     img.write_to(&mut buf, image::ImageFormat::Png)
         .map_err(|e| ProcessingError::Encode(e.to_string()))?;
-
-    Ok(buf.into_inner())
+    optimize_lossless(&buf.into_inner(), config)
 }
 
-/// Decode PNG -> quantize colors -> encode as indexed palette PNG
-fn quantize_png(input: &[u8], config: &ProcessingConfig) -> Result<Vec<u8>, ProcessingError> {
-    // Step 1: Decode to RGBA pixels
-    let img = image::load_from_memory_with_format(input, image::ImageFormat::Png)
-        .map_err(|e| ProcessingError::Decode(e.to_string()))?;
-
-    // Resize if requested
-    let img = maybe_resize(img, config);
-
+/// Quantize colors of a decoded image -> encode as indexed palette PNG
+fn quantize_dynamic_image(
+    img: &DynamicImage,
+    quality: u8,
+    speed: i32,
+) -> Result<Vec<u8>, ProcessingError> {
     let (width, height) = img.dimensions();
     let rgba = img.to_rgba8();
     let raw_pixels = rgba.as_raw();
@@ -233,11 +244,11 @@ fn quantize_png(input: &[u8], config: &ProcessingConfig) -> Result<Vec<u8>, Proc
         )
     };
 
-    // Step 2: Quantize with imagequant
+    // Quantize with imagequant
     let mut attr = imagequant::new();
-    attr.set_quality(0, config.quality)
+    attr.set_quality(0, quality)
         .map_err(|e| ProcessingError::Quantize(e.to_string()))?;
-    attr.set_speed(config.speed)
+    attr.set_speed(speed)
         .map_err(|e| ProcessingError::Quantize(e.to_string()))?;
 
     let mut image = attr
@@ -252,7 +263,7 @@ fn quantize_png(input: &[u8], config: &ProcessingConfig) -> Result<Vec<u8>, Proc
         .remapped(&mut image)
         .map_err(|e| ProcessingError::Quantize(e.to_string()))?;
 
-    // Step 3: Encode as indexed PNG with lodepng
+    // Encode as indexed PNG with lodepng
     let lodepng_palette: Vec<lodepng::RGBA> = palette
         .iter()
         .map(|c| lodepng::RGBA {

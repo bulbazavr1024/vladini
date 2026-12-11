@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use clap_complete::Shell;
 
-use crate::config::{ProcessingConfig, StripMode};
+use crate::config::{ProcessingConfig, StripMode, parse_byte_size};
 
 /// CLI tool for image/video compression, conversion, and metadata management
 #[derive(Debug, Parser)]
@@ -61,6 +62,18 @@ pub enum Command {
         /// Resize height in pixels (preserves aspect ratio if width is omitted)
         #[arg(long)]
         height: Option<u32>,
+
+        /// Never upscale images or videos beyond their original dimensions
+        #[arg(long)]
+        no_upscale: bool,
+
+        /// Target maximum output file size, e.g. 500K, 2M, 10MB
+        #[arg(long, value_parser = parse_byte_size)]
+        max_size: Option<u64>,
+
+        /// Max files processed in parallel (default: CPU cores)
+        #[arg(short, long)]
+        jobs: Option<usize>,
     },
 
     /// Convert images, audio and video between formats (audio/video via ffmpeg)
@@ -71,7 +84,7 @@ pub enum Command {
         /// Output file or directory (default: next to the input)
         output: Option<PathBuf>,
 
-        /// Target format: png, jpg, webp, or any ffmpeg extension (mp3, flac, ogg, m4a, mp4, webm, mkv, gif, ...).
+        /// Target format: png, jpg, webp, avif, or any ffmpeg extension (mp3, flac, ogg, m4a, mp4, webm, mkv, gif, ...).
         /// Defaults to the output file's extension
         #[arg(long, short = 't', value_name = "FORMAT")]
         to: Option<String>,
@@ -100,6 +113,14 @@ pub enum Command {
         #[arg(long)]
         height: Option<u32>,
 
+        /// Never upscale images or videos beyond their original dimensions
+        #[arg(long)]
+        no_upscale: bool,
+
+        /// Target maximum output file size, e.g. 500K, 2M, 10MB
+        #[arg(long, value_parser = parse_byte_size)]
+        max_size: Option<u64>,
+
         /// Start position for audio/video, e.g. 90 or 1:30
         #[arg(long)]
         start: Option<String>,
@@ -119,6 +140,14 @@ pub enum Command {
         /// Create .bak backup before overwriting
         #[arg(long)]
         backup: bool,
+
+        /// Show what would be done without writing or deleting files
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Delete source file after successful conversion
+        #[arg(long)]
+        delete_source: bool,
     },
 
     /// Display file metadata without processing
@@ -131,9 +160,9 @@ pub enum Command {
         recursive: bool,
     },
 
-    /// Extract frames from MP4 videos to PNG images
+    /// Extract frames from videos (mp4, mov, mkv, webm, avi, ...) to images
     Extract {
-        /// Input MP4 file or directory
+        /// Input video file or directory
         input: PathBuf,
 
         /// Output directory for frames
@@ -143,9 +172,34 @@ pub enum Command {
         #[arg(long, short = 'f', default_value_t = 1.0)]
         fps: f32,
 
+        /// Output image format for extracted frames (png, jpg, webp)
+        #[arg(long, default_value = "png")]
+        format: String,
+
+        /// Start position in the video, e.g. 90 or 1:30
+        #[arg(long)]
+        start: Option<String>,
+
+        /// End position in the video, e.g. 2:45
+        #[arg(long)]
+        end: Option<String>,
+
         /// Process directories recursively
         #[arg(short, long)]
         recursive: bool,
+    },
+
+    /// Check for updates or self-update vladini from GitHub Releases
+    Update {
+        /// Only check if a newer release is available without installing
+        #[arg(long)]
+        check: bool,
+    },
+
+    /// Generate shell completion script (zsh, bash, fish, powershell, elvish)
+    Completions {
+        /// Target shell
+        shell: Shell,
     },
 }
 
@@ -160,6 +214,8 @@ impl Cli {
         cmd_backup: bool,
         cmd_resize_width: Option<u32>,
         cmd_resize_height: Option<u32>,
+        cmd_no_upscale: bool,
+        cmd_max_size: Option<u64>,
     ) -> ProcessingConfig {
         ProcessingConfig {
             quality: cmd_quality,
@@ -172,6 +228,8 @@ impl Cli {
             fps: 0.0,
             resize_width: cmd_resize_width,
             resize_height: cmd_resize_height,
+            no_upscale: cmd_no_upscale,
+            max_size: cmd_max_size,
             ..Default::default()
         }
     }

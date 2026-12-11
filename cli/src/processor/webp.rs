@@ -3,7 +3,7 @@ use image::GenericImageView;
 use crate::config::{ProcessingConfig, StripMode};
 use crate::error::ProcessingError;
 use crate::format::ImageFormat;
-use crate::processor::{ImageProcessor, maybe_resize};
+use crate::processor::{ImageProcessor, decode_image, encode_within_max_size, maybe_resize};
 
 pub struct WebpProcessor;
 
@@ -165,40 +165,27 @@ impl ImageProcessor for WebpProcessor {
     }
 
     fn process(&self, input: &[u8], config: &ProcessingConfig) -> Result<Vec<u8>, ProcessingError> {
-        // Decode WebP
-        let img = image::load_from_memory_with_format(input, image::ImageFormat::WebP)
-            .map_err(|e| ProcessingError::Decode(e.to_string()))?;
-
-        // Resize if requested
+        let img = decode_image(input, Some(image::ImageFormat::WebP))?;
         let img = maybe_resize(img, config);
 
         let (width, height) = img.dimensions();
         let rgba = img.to_rgba8();
 
-        // Encode with WebP
-        let encoder = if config.no_lossy {
-            // Lossless mode
-            webp::Encoder::from_rgba(rgba.as_raw(), width, height)
-        } else {
-            // Lossy mode with quality setting
-            webp::Encoder::from_rgba(rgba.as_raw(), width, height)
+        let encode_at = |q: u8| -> Result<Vec<u8>, ProcessingError> {
+            let encoder = webp::Encoder::from_rgba(rgba.as_raw(), width, height);
+            let encoded = if config.no_lossy {
+                encoder.encode_lossless()
+            } else {
+                encoder.encode(q as f32)
+            };
+            let mut output = encoded.to_vec();
+            if config.strip != StripMode::None {
+                output = strip_webp_metadata(&output, config.strip)?;
+            }
+            Ok(output)
         };
 
-        let encoded = if config.no_lossy {
-            encoder.encode_lossless()
-        } else {
-            // Map quality 0-100 to WebP quality (0-100)
-            encoder.encode(config.quality as f32)
-        };
-
-        let mut output = encoded.to_vec();
-
-        // Strip metadata if requested
-        if config.strip != StripMode::None {
-            output = strip_webp_metadata(&output, config.strip)?;
-        }
-
-        Ok(output)
+        encode_within_max_size(config, encode_at)
     }
 }
 

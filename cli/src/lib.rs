@@ -7,3 +7,4 @@ pub mod io;
 pub mod pipeline;
 pub mod processor;
 pub mod report;
+pub mod updater;

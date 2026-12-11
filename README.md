@@ -34,10 +34,12 @@ vladini/
 
 ### Operations
 
-- **Compress**: Reduce file size with lossy/lossless algorithms + optional resize
-- **Convert**: Transform between image formats (PNG ↔ JPG ↔ WebP), or convert audio/video (e.g. `--to mp3`, `--to mp4`) via ffmpeg. Any target the installed ffmpeg supports works. Supports resizing, trimming (`--start/--end`), audio bitrate (`-b`) and parallel jobs (`-j`)
+- **Compress**: Reduce file size with lossy/lossless algorithms, optional resize (`--width/--height`, `--no-upscale`), `--max-size`, and parallel jobs (`-j`)
+- **Convert**: Transform between image formats (PNG ↔ JPG ↔ WebP → AVIF, plus HEIC/HEIF input), or convert audio/video (e.g. `--to mp3`, `--to mp4`) via ffmpeg. Supports resizing (`--no-upscale`), `--max-size`, trimming (`--start/--end`), audio bitrate (`-b`), `--dry-run`, `--delete-source`, and parallel jobs (`-j`)
 - **Inspect**: View detailed metadata
-- **Extract**: Extract video frames to PNG images
+- **Extract**: Extract video frames (MP4, MOV, MKV, WebM, AVI, ...) to PNG/JPG/WebP with optional `--start/--end`
+- **Update**: Self-update to the latest GitHub Release (`vladini update`, or `vladini update --check`)
+- **Completions**: Generate shell completions (`vladini completions zsh`)
 
 ## Quick Start
 
@@ -207,9 +209,9 @@ Bump `version` in `cli/Cargo.toml`, commit, then push a matching tag:
 git tag v0.2.1 && git push origin main v0.2.1
 ```
 
-GitHub Actions (`.github/workflows/release.yml`) builds the arm64 binary, attaches it to a GitHub Release
+GitHub Actions (`.github/workflows/release.yml`) builds both `macos-arm64` and `windows-x86_64` archives with `SHA256SUMS.txt`, attaches them to a GitHub Release,
 and commits the updated Homebrew formula (`Formula/vladini.rb`) to `main` — run `git pull` afterwards.
-Installed copies pick it up with `brew upgrade vladini`.
+Standalone copies update with `vladini update` (and Homebrew copies with `brew upgrade vladini`).
 
 ## License
 
@@ -252,6 +254,14 @@ This is a personal project, but suggestions are welcome.
 - Check ffmpeg: `brew install ffmpeg` (macOS)
 
 ## Changelog
+
+### v0.3.0 (2026-12-11)
+- Added `vladini update` (with `--check` and `SHA256SUMS.txt` verification) and Windows x86_64 release builds in CI
+- Added `vladini completions <shell>` for shell autocompletion
+- Added `--max-size`, `--no-upscale`, and EXIF auto-orientation for `compress` and `convert`
+- Added `compress` resize support for MP4 and `-j/--jobs` parallelism
+- Added AVIF output, HEIC/HEIF input, lossy PNG encoding, `--dry-run`, and `--delete-source` to `convert`
+- Expanded `extract` to all ffmpeg video formats with `--format`, `--start`, and `--end`
 
 ### v0.2.0 (2026-09-29)
 - Renamed the tool to `vladini`

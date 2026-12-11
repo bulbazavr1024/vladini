@@ -1,7 +1,7 @@
 # Vladini - AI Context & Development Guide
 
 > **Purpose**: This file provides context for AI assistants working on this project.
-> **Last Updated**: 2026-09-29
+> **Last Updated**: 2026-12-11
 
 ## Project Overview
 
@@ -233,28 +233,42 @@ compress [OPTIONS] <INPUT> [OUTPUT]
   -r, --recursive
   --backup
   --dry-run
-  --width <pixels>           # Resize width (preserves aspect ratio if height omitted)
-  --height <pixels>          # Resize height (preserves aspect ratio if width omitted)
+  --width <pixels>           # Resize width (images + lossy MP4)
+  --height <pixels>          # Resize height (images + lossy MP4)
+  --no-upscale               # Never enlarge beyond original dimensions
+  --max-size <size>          # Target max size, e.g. 500K, 2M, 10MB
+  -j, --jobs <N>             # Max parallel files (default: CPU cores)
 
 convert [OPTIONS] <INPUT> [OUTPUT]
-  -t, --to <format>          # png|jpg|jpeg|webp or any ffmpeg extension; default: output file's extension
+  -t, --to <format>          # png|jpg|jpeg|webp|avif or any ffmpeg extension; default: output file's extension
   -q, --quality <0-100>      # Default: 80 (audio bitrate / video CRF for ffmpeg targets)
   -b, --bitrate <e.g. 192k>  # Audio bitrate, overrides -q
   --no-lossy
   --strip <all|safe|none>    # Default: none (audio/video tags kept)
   --width <pixels>           # Resize (images: image crate, video/gif: ffmpeg scale)
   --height <pixels>
-  --start <pos>              # Trim audio/video, e.g. 1:30 (error for png/jpg/webp)
+  --no-upscale               # Never enlarge beyond original dimensions
+  --max-size <size>          # Target max size, e.g. 500K, 2M, 10MB
+  --start <pos>              # Trim audio/video, e.g. 1:30 (error for image targets)
   --end <pos>                # Position in the source, e.g. 2:45 (not a duration)
   -j, --jobs <N>             # Max parallel files (default: CPU cores)
   -r, --recursive
   --backup
+  --dry-run
+  --delete-source            # Delete input after verified successful conversion
 
 inspect [OPTIONS] <INPUT>
   -r, --recursive
 
 extract [OPTIONS] <INPUT> <OUTPUT>
   -f, --fps <N>              # Default: 1, 0=all
+  --format <png|jpg|webp>    # Default: png
+  --start <pos>
+  --end <pos>
+  -r, --recursive
+
+update [--check]             # Self-update from GitHub Releases (verifies SHA256SUMS.txt)
+completions <SHELL>          # Generate shell completion script (zsh, bash, fish, powershell, elvish)
 ```
 
 ### Global Options

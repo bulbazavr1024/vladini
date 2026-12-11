@@ -1,16 +1,17 @@
-use image::{GenericImageView, ImageFormat as ImgFormat, DynamicImage};
-use std::io::Cursor;
+use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder};
 use std::path::Path;
 use std::process::Command;
 
 use crate::config::{ProcessingConfig, StripMode};
 use crate::error::ProcessingError;
-use crate::processor::maybe_resize;
-use crate::processor::mp4::is_ffmpeg_available;
+use crate::processor::jpg::encode_jpeg_rgb;
+use crate::processor::mp4::{is_ffmpeg_available, target_video_kbps};
+use crate::processor::png::encode_png_image;
+use crate::processor::{decode_image, encode_within_max_size, ffmpeg_scale_filter, maybe_resize};
 
 /// Input extensions `convert` picks up when walking a directory
 pub const MEDIA_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "avif",
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "avif", "heic", "heif",
     "mp3", "wav", "flac", "ogg", "oga", "opus", "m4a", "aac", "aiff", "wma", "ac3", "mka",
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "wmv", "mpg", "mpeg", "3gp",
 ];
@@ -20,11 +21,22 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "wav", "flac", "ogg", "oga", "opus", "m4a", "aac", "aiff", "wma", "ac3", "mka",
 ];
 
+/// Video extensions supported by `extract` and ffmpeg-based video operations
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "wmv", "mpg", "mpeg", "3gp",
+];
+
+/// Returns true if the extension represents an image input (including HEIC/HEIF).
+pub fn is_image_extension(ext: &str) -> bool {
+    matches!(ext, "heic" | "heif") || image::ImageFormat::from_extension(ext).is_some()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConvertFormat {
     Png,
     Jpg,
     Webp,
+    Avif,
 }
 
 impl ConvertFormat {
@@ -33,6 +45,7 @@ impl ConvertFormat {
             "png" => Some(ConvertFormat::Png),
             "jpg" | "jpeg" => Some(ConvertFormat::Jpg),
             "webp" => Some(ConvertFormat::Webp),
+            "avif" => Some(ConvertFormat::Avif),
             _ => None,
         }
     }
@@ -42,6 +55,7 @@ impl ConvertFormat {
             ConvertFormat::Png => "png",
             ConvertFormat::Jpg => "jpg",
             ConvertFormat::Webp => "webp",
+            ConvertFormat::Avif => "avif",
         }
     }
 
@@ -50,8 +64,92 @@ impl ConvertFormat {
             ConvertFormat::Png => "PNG",
             ConvertFormat::Jpg => "JPEG",
             ConvertFormat::Webp => "WebP",
+            ConvertFormat::Avif => "AVIF",
         }
     }
+}
+
+/// Convert an image file on disk to `target_format`.
+/// Handles HEIC/HEIF and AVIF inputs by decoding via ffmpeg (or macOS `sips` for HEIC/HEIF).
+pub fn convert_image_file(
+    input_path: &Path,
+    target_format: ConvertFormat,
+    config: &ProcessingConfig,
+) -> Result<Vec<u8>, ProcessingError> {
+    let ext = input_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let data = if matches!(ext.as_str(), "heic" | "heif" | "avif") {
+        decode_external_image_to_png(input_path, &ext)?
+    } else {
+        std::fs::read(input_path).map_err(|e| ProcessingError::ReadFile {
+            path: input_path.to_path_buf(),
+            source: e,
+        })?
+    };
+
+    convert_image(&data, target_format, config)
+}
+
+/// Decode HEIC/HEIF/AVIF into lossless PNG bytes via ffmpeg (or built-in `sips` on macOS).
+fn decode_external_image_to_png(input_path: &Path, ext: &str) -> Result<Vec<u8>, ProcessingError> {
+    if is_ffmpeg_available() {
+        let out = Command::new("ffmpeg")
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(input_path)
+            .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+            .output();
+        if let Ok(output) = out {
+            if output.status.success() && !output.stdout.is_empty() {
+                return Ok(output.stdout);
+            }
+            log::debug!(
+                "ffmpeg failed to decode {}: {}",
+                input_path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if matches!(ext, "heic" | "heif") {
+            let temp_png = std::env::temp_dir().join(format!(
+                "vladini_sips_{}_{:?}.png",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let status = Command::new("sips")
+                .args(["-s", "format", "png"])
+                .arg(input_path)
+                .arg("--out")
+                .arg(&temp_png)
+                .output()
+                .map_err(|e| ProcessingError::Decode(format!("Failed to execute sips: {}", e)))?;
+            if status.status.success() {
+                let bytes = std::fs::read(&temp_png).map_err(|e| ProcessingError::ReadFile {
+                    path: temp_png.clone(),
+                    source: e,
+                });
+                let _ = std::fs::remove_file(&temp_png);
+                return bytes;
+            }
+            let _ = std::fs::remove_file(&temp_png);
+        }
+    }
+
+    Err(ProcessingError::Decode(format!(
+        "Cannot decode .{} image (requires ffmpeg with {} support{})",
+        ext,
+        ext,
+        if cfg!(target_os = "macos") {
+            " or macOS sips"
+        } else {
+            ""
+        }
+    )))
 }
 
 /// Convert image from one format to another
@@ -60,9 +158,7 @@ pub fn convert_image(
     target_format: ConvertFormat,
     config: &ProcessingConfig,
 ) -> Result<Vec<u8>, ProcessingError> {
-    // Load image (supports PNG, JPG, WebP automatically)
-    let img = image::load_from_memory(input)
-        .map_err(|e| ProcessingError::Decode(format!("Failed to load image: {}", e)))?;
+    let img = decode_image(input, None)?;
     let img = maybe_resize(img, config);
 
     log::debug!(
@@ -72,11 +168,11 @@ pub fn convert_image(
         target_format.as_str()
     );
 
-    // Convert based on target format
     let output = match target_format {
         ConvertFormat::Png => convert_to_png(&img, config)?,
         ConvertFormat::Jpg => convert_to_jpg(&img, config)?,
         ConvertFormat::Webp => convert_to_webp(&img, config)?,
+        ConvertFormat::Avif => convert_to_avif(&img, config)?,
     };
 
     log::debug!(
@@ -88,49 +184,21 @@ pub fn convert_image(
     Ok(output)
 }
 
-/// Convert to PNG format
+/// Convert to PNG format (lossy via imagequant + oxipng, or lossless via oxipng)
 fn convert_to_png(img: &DynamicImage, config: &ProcessingConfig) -> Result<Vec<u8>, ProcessingError> {
-    let mut output = Vec::new();
-    let mut cursor = Cursor::new(&mut output);
-
-    if config.no_lossy {
-        // Lossless PNG
-        img.write_to(&mut cursor, ImgFormat::Png)
-            .map_err(|e| ProcessingError::Encode(format!("Failed to encode PNG: {}", e)))?;
-    } else {
-        // For lossy PNG, we could use imagequant here
-        // For now, just save as regular PNG and let PNG processor optimize it later
-        img.write_to(&mut cursor, ImgFormat::Png)
-            .map_err(|e| ProcessingError::Encode(format!("Failed to encode PNG: {}", e)))?;
-    }
-
-    Ok(output)
+    encode_png_image(img, config)
 }
 
 /// Convert to JPEG format
 fn convert_to_jpg(img: &DynamicImage, config: &ProcessingConfig) -> Result<Vec<u8>, ProcessingError> {
-    let mut output = Vec::new();
-    let mut cursor = Cursor::new(&mut output);
-
-    // Convert to RGB (JPEG doesn't support alpha)
     let rgb_img = img.to_rgb8();
+    let (width, height) = (rgb_img.width(), rgb_img.height());
 
-    // Create JPEG encoder with quality
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-        &mut cursor,
-        config.quality,
-    );
+    if config.no_lossy {
+        return encode_jpeg_rgb(rgb_img.as_raw(), width, height, 100);
+    }
 
-    encoder
-        .encode(
-            rgb_img.as_raw(),
-            rgb_img.width(),
-            rgb_img.height(),
-            image::ExtendedColorType::Rgb8,
-        )
-        .map_err(|e| ProcessingError::Encode(format!("Failed to encode JPEG: {}", e)))?;
-
-    Ok(output)
+    encode_within_max_size(config, |q| encode_jpeg_rgb(rgb_img.as_raw(), width, height, q))
 }
 
 /// Convert to WebP format
@@ -138,15 +206,42 @@ fn convert_to_webp(img: &DynamicImage, config: &ProcessingConfig) -> Result<Vec<
     let rgba = img.to_rgba8();
     let (width, height) = img.dimensions();
 
-    let encoder = webp::Encoder::from_rgba(rgba.as_raw(), width, height);
+    encode_within_max_size(config, |q| {
+        let encoder = webp::Encoder::from_rgba(rgba.as_raw(), width, height);
+        let encoded = if config.no_lossy {
+            encoder.encode_lossless()
+        } else {
+            encoder.encode(q as f32)
+        };
+        Ok(encoded.to_vec())
+    })
+}
 
-    let encoded = if config.no_lossy {
-        encoder.encode_lossless()
-    } else {
-        encoder.encode(config.quality as f32)
+/// Convert to AVIF format (pure-Rust ravif encoder via `image` crate)
+fn convert_to_avif(img: &DynamicImage, config: &ProcessingConfig) -> Result<Vec<u8>, ProcessingError> {
+    let rgba = img.to_rgba8();
+    let (width, height) = img.dimensions();
+    // ravif speed: 1 (slowest/best) ..= 10 (fastest); default speed 3 -> ravif 6 for practical speed
+    let avif_speed = (config.speed.clamp(1, 10) as u8).max(4);
+
+    let encode_at = |q: u8| -> Result<Vec<u8>, ProcessingError> {
+        let mut output = Vec::new();
+        let encoder = image::codecs::avif::AvifEncoder::new_with_speed_quality(
+            &mut output,
+            avif_speed,
+            q.clamp(1, 100),
+        );
+        encoder
+            .write_image(rgba.as_raw(), width, height, ExtendedColorType::Rgba8)
+            .map_err(|e| ProcessingError::Encode(format!("Failed to encode AVIF: {}", e)))?;
+        Ok(output)
     };
 
-    Ok(encoded.to_vec())
+    if config.no_lossy {
+        return encode_at(100);
+    }
+
+    encode_within_max_size(config, encode_at)
 }
 
 /// Convert any audio/video file with ffmpeg. Container and codecs are picked by ffmpeg
@@ -214,19 +309,30 @@ pub fn convert_media(input: &Path, output: &Path, config: &ProcessingConfig) -> 
             cmd.arg("-b:a").arg(bitrate);
         }
 
-        // Same quality -> CRF mapping as MP4 compression; -b:v 0 puts VP9/AV1 into pure CRF mode
-        let crf = (((100 - config.quality) as f32 * 0.33 + 18.0) as u32).clamp(18, 35);
-        cmd.arg("-crf").arg(crf.to_string()).args(["-b:v", "0"]);
+        let audio_kbps = config
+            .audio_bitrate
+            .as_deref()
+            .and_then(parse_kbps)
+            .unwrap_or(128);
+        let clip_duration = effective_duration_secs(input, config.start.as_deref(), config.end.as_deref());
 
-        // -2 keeps the aspect ratio with an even size, which h264 requires
-        let scale = match (config.resize_width, config.resize_height) {
-            (None, None) => None,
-            (w, h) => Some(format!(
-                "scale={}:{}",
-                w.map_or(-2, |w| w as i64),
-                h.map_or(-2, |h| h as i64)
-            )),
-        };
+        if ext != "gif" {
+            if let Some(vkbps) = config
+                .max_size
+                .and_then(|limit| clip_duration.and_then(|d| target_video_kbps(limit, d, audio_kbps)))
+            {
+                log::debug!("Using ffmpeg target bitrate {}k for --max-size", vkbps);
+                cmd.arg("-b:v").arg(format!("{}k", vkbps));
+                cmd.arg("-maxrate").arg(format!("{}k", vkbps));
+                cmd.arg("-bufsize").arg(format!("{}k", vkbps * 2));
+            } else {
+                // Same quality -> CRF mapping as MP4 compression; -b:v 0 puts VP9/AV1 into pure CRF mode
+                let crf = (((100 - config.quality) as f32 * 0.33 + 18.0) as u32).clamp(18, 35);
+                cmd.arg("-crf").arg(crf.to_string()).args(["-b:v", "0"]);
+            }
+        }
+
+        let scale = ffmpeg_scale_filter(config);
         let filter = if ext == "gif" {
             // Palette built from the clip itself; the default fixed palette looks washed out
             let prefix = scale.map(|s| s + ",").unwrap_or_default();
@@ -266,6 +372,41 @@ fn source_kbps(input: &Path) -> Option<u32> {
         .ok()?;
     let bps: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
     u32::try_from(bps.div_ceil(1000)).ok()
+}
+
+/// Duration of a media file in seconds (adjusted for `--start` / `--end` if provided).
+fn effective_duration_secs(input: &Path, start: Option<&str>, end: Option<&str>) -> Option<f64> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+        .arg(input)
+        .output()
+        .ok()?;
+    let total: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    let s = start.and_then(parse_timestamp_secs).unwrap_or(0.0);
+    let e = end.and_then(parse_timestamp_secs).unwrap_or(total).min(total);
+    let dur = e - s;
+    (dur > 0.0).then_some(dur)
+}
+
+fn parse_timestamp_secs(s: &str) -> Option<f64> {
+    let parts: Vec<f64> = s.trim().split(':').map(|p| p.parse::<f64>().ok()).collect::<Option<_>>()?;
+    match parts.as_slice() {
+        [sec] => Some(*sec),
+        [min, sec] => Some(min * 60.0 + sec),
+        [hr, min, sec] => Some(hr * 3600.0 + min * 60.0 + sec),
+        _ => None,
+    }
+}
+
+fn parse_kbps(s: &str) -> Option<u32> {
+    let t = s.trim().to_ascii_lowercase();
+    if let Some(n) = t.strip_suffix('k') {
+        n.parse().ok()
+    } else if let Some(n) = t.strip_suffix('m') {
+        n.parse::<u32>().ok().map(|v| v * 1000)
+    } else {
+        t.parse::<u32>().ok().map(|bps| bps / 1000)
+    }
 }
 
 #[cfg(test)]
@@ -397,6 +538,92 @@ mod tests {
 
         convert_media(&src, &mp3, &ProcessingConfig::default()).unwrap();
         assert_eq!(probe(&mp3, "format_tags=title"), "");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn convert_image_png_lossy_and_avif_and_max_size() {
+        use std::io::Cursor;
+
+        // Build a synthetic 64x64 photo-like textured PNG (many unique colors, non-trivial entropy)
+        let mut img = image::RgbaImage::new(64, 64);
+        let mut seed: u32 = 0x1234_5678;
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let r = ((x * 3) as u8).wrapping_add((seed >> 24) as u8 & 0x3f);
+            let g = ((y * 3) as u8).wrapping_add((seed >> 16) as u8 & 0x3f);
+            let b = (((x ^ y) * 3) as u8).wrapping_add((seed >> 8) as u8 & 0x3f);
+            *px = image::Rgba([r, g, b, 255]);
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        // Lossy PNG conversion should quantize and be smaller than lossless truecolor
+        let lossy_png = convert_image(&png_bytes, ConvertFormat::Png, &ProcessingConfig {
+            quality: 60,
+            ..Default::default()
+        }).unwrap();
+        let lossless_png = convert_image(&png_bytes, ConvertFormat::Png, &ProcessingConfig {
+            no_lossy: true,
+            ..Default::default()
+        }).unwrap();
+        assert!(lossy_png.len() < lossless_png.len(), "{} vs {}", lossy_png.len(), lossless_png.len());
+
+        // AVIF conversion produces valid ISO BMFF ftyp box with "avif" brand
+        let avif = convert_image(&png_bytes, ConvertFormat::Avif, &ProcessingConfig {
+            quality: 75,
+            speed: 8,
+            ..Default::default()
+        }).unwrap();
+        assert!(avif.len() > 16);
+        assert_eq!(&avif[4..12], b"ftypavif");
+
+        // JPEG conversion with --max-size fits within target
+        let jpg_full = convert_image(&png_bytes, ConvertFormat::Jpg, &ProcessingConfig {
+            quality: 95,
+            ..Default::default()
+        }).unwrap();
+        let cap = (jpg_full.len() as u64 * 2) / 3;
+        let jpg_capped = convert_image(&png_bytes, ConvertFormat::Jpg, &ProcessingConfig {
+            quality: 95,
+            max_size: Some(cap),
+            ..Default::default()
+        }).unwrap();
+        assert!(jpg_capped.len() as u64 <= cap, "{} > {}", jpg_capped.len(), cap);
+    }
+
+    #[test]
+    fn extract_frames_supports_mkv_format_and_trim() {
+        if !is_ffmpeg_available() {
+            eprintln!("skipped: ffmpeg not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vladini_extract_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mkv = dir.join("clip.mkv");
+        let status = Command::new("ffmpeg")
+            .args(["-nostdin", "-y", "-loglevel", "error",
+                   "-f", "lavfi", "-i", "testsrc=s=64x48:d=3"])
+            .arg(&mkv)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let count = crate::processor::mp4::extract_frames(
+            &mkv,
+            &dir,
+            1.0,
+            "jpg",
+            Some("0.5"),
+            Some("2.5"),
+        )
+        .unwrap();
+        assert!((1..=3).contains(&count), "expected 1..=3 frames, got {}", count);
+        assert!(dir.join("clip_frames/frame_0001.jpg").is_file());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

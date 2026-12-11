@@ -4,17 +4,40 @@ use std::process::Command;
 use crate::config::{ProcessingConfig, StripMode};
 use crate::error::ProcessingError;
 use crate::format::ImageFormat;
-use crate::processor::ImageProcessor;
+use crate::processor::{ImageProcessor, ffmpeg_scale_filter};
 
 pub struct Mp4Processor;
 
-/// Extract frames from MP4 video to PNG images
+/// Extract frames from a video file to PNG images (convenience wrapper).
 pub fn extract_frames_to_png(
     input_path: &std::path::Path,
     output_dir: &std::path::Path,
     fps: f32,
 ) -> Result<usize, ProcessingError> {
+    extract_frames(input_path, output_dir, fps, "png", None, None)
+}
+
+/// Extract frames from any ffmpeg-supported video to `png`, `jpg`, or `webp` images.
+pub fn extract_frames(
+    input_path: &std::path::Path,
+    output_dir: &std::path::Path,
+    fps: f32,
+    format: &str,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<usize, ProcessingError> {
     use std::fs;
+
+    let ext = match format.to_ascii_lowercase().as_str() {
+        "png" => "png",
+        "jpg" | "jpeg" => "jpg",
+        "webp" => "webp",
+        other => {
+            return Err(ProcessingError::Encode(format!(
+                "unsupported extract format '{other}' (use png, jpg, or webp)"
+            )));
+        }
+    };
 
     if !is_ffmpeg_available() {
         return Err(ProcessingError::Encode(
@@ -34,8 +57,14 @@ pub fn extract_frames_to_png(
 
     // Build ffmpeg command
     let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
+    if let Some(s) = start {
+        cmd.arg("-ss").arg(s);
+    }
+    if let Some(e) = end {
+        cmd.arg("-to").arg(e);
+    }
     cmd.arg("-i").arg(input_path);
-    cmd.arg("-y"); // Overwrite output files
 
     // Frame extraction filter
     if fps > 0.0 {
@@ -45,7 +74,7 @@ pub fn extract_frames_to_png(
     // If fps == 0, extract all frames (no filter)
 
     // Output format
-    let output_pattern = frames_dir.join("frame_%04d.png");
+    let output_pattern = frames_dir.join(format!("frame_%04d.{}", ext));
     cmd.arg(output_pattern);
 
     // Execute ffmpeg
@@ -58,7 +87,7 @@ pub fn extract_frames_to_png(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         log::error!("ffmpeg failed: {}", stderr);
-        return Err(ProcessingError::Encode(format!("ffmpeg failed: {}", stderr)));
+        return Err(ProcessingError::Encode(format!("ffmpeg failed: {}", stderr.trim())));
     }
 
     // Count extracted frames
@@ -66,17 +95,19 @@ pub fn extract_frames_to_png(
         .map_err(|e| ProcessingError::Encode(format!("Failed to read frames directory: {}", e)))?
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
-            entry.path()
+            entry
+                .path()
                 .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext == "png")
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case(ext))
                 .unwrap_or(false)
         })
         .count();
 
     log::info!(
-        "Extracted {} frames to {}",
+        "Extracted {} {} frames to {}",
         frame_count,
+        ext,
         frames_dir.display()
     );
 
@@ -226,13 +257,16 @@ impl ImageProcessor for Mp4Processor {
         }
 
         if config.no_lossy {
+            if config.resize_width.is_some() || config.resize_height.is_some() {
+                log::warn!("--width/--height ignored on MP4 with --no-lossy (stream copy cannot resize)");
+            }
             // Lossless mode: only strip metadata using ffmpeg
             log::debug!("MP4 lossless mode: stripping metadata only");
-            compress_mp4_with_ffmpeg(input, config, true)
+            compress_mp4_with_ffmpeg(input, config, true, mp4.duration().as_secs_f64())
         } else {
             // Lossy mode: re-encode with compression
             log::debug!("MP4 lossy mode: re-encoding with quality {}", config.quality);
-            compress_mp4_with_ffmpeg(input, config, false)
+            compress_mp4_with_ffmpeg(input, config, false, mp4.duration().as_secs_f64())
         }
     }
 }
@@ -246,8 +280,24 @@ pub(crate) fn is_ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Compute target video bitrate (kbps) to fit within `max_size` bytes for a clip of `duration_secs`.
+pub(crate) fn target_video_kbps(max_size: u64, duration_secs: f64, audio_kbps: u32) -> Option<u32> {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return None;
+    }
+    // 5% container/mux overhead margin
+    let total_kbps = ((max_size as f64 * 8.0 * 0.95) / (duration_secs * 1000.0)) as u64;
+    let video_kbps = total_kbps.saturating_sub(audio_kbps as u64).max(100);
+    u32::try_from(video_kbps).ok()
+}
+
 /// Compress MP4 using ffmpeg
-fn compress_mp4_with_ffmpeg(input: &[u8], config: &ProcessingConfig, lossless: bool) -> Result<Vec<u8>, ProcessingError> {
+fn compress_mp4_with_ffmpeg(
+    input: &[u8],
+    config: &ProcessingConfig,
+    lossless: bool,
+    duration_secs: f64,
+) -> Result<Vec<u8>, ProcessingError> {
     use std::io::Write;
 
     // Create temporary files with unique names per invocation
@@ -265,8 +315,8 @@ fn compress_mp4_with_ffmpeg(input: &[u8], config: &ProcessingConfig, lossless: b
 
     // Build ffmpeg command
     let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
     cmd.arg("-i").arg(&input_path);
-    cmd.arg("-y"); // Overwrite output file
 
     if lossless {
         // Lossless: copy video/audio streams, only strip metadata
@@ -287,25 +337,31 @@ fn compress_mp4_with_ffmpeg(input: &[u8], config: &ProcessingConfig, lossless: b
         // Fast start
         cmd.arg("-movflags").arg("+faststart");
     } else {
-        // Lossy: re-encode with compression
-        // Map quality (0-100) to CRF (0-51, lower is better)
-        // quality 100 -> CRF 18 (very high quality)
-        // quality 80 -> CRF 23 (good quality, default)
-        // quality 50 -> CRF 28 (medium quality)
-        // quality 0 -> CRF 35 (low quality)
-        let crf = ((100 - config.quality) as f32 * 0.33 + 18.0) as u32;
-        let crf = crf.min(35).max(18);
-
-        log::debug!("Using ffmpeg with CRF {} (quality {})", crf, config.quality);
-
         // Video encoding
         cmd.arg("-c:v").arg("libx264");
-        cmd.arg("-crf").arg(crf.to_string());
+
+        let audio_kbps = 128u32;
+        if let Some(vkbps) = config
+            .max_size
+            .and_then(|limit| target_video_kbps(limit, duration_secs, audio_kbps))
+        {
+            log::debug!("Using ffmpeg target bitrate {}k for --max-size", vkbps);
+            cmd.arg("-b:v").arg(format!("{}k", vkbps));
+            cmd.arg("-maxrate").arg(format!("{}k", vkbps));
+            cmd.arg("-bufsize").arg(format!("{}k", vkbps * 2));
+        } else {
+            // Map quality (0-100) to CRF (0-51, lower is better)
+            let crf = ((100 - config.quality) as f32 * 0.33 + 18.0) as u32;
+            let crf = crf.min(35).max(18);
+            log::debug!("Using ffmpeg with CRF {} (quality {})", crf, config.quality);
+            cmd.arg("-crf").arg(crf.to_string());
+        }
+
+        if let Some(scale) = ffmpeg_scale_filter(config) {
+            cmd.arg("-vf").arg(scale);
+        }
 
         // Map speed (1-10) to preset
-        // speed 1 (slowest) -> veryslow
-        // speed 3 (default) -> medium
-        // speed 10 (fastest) -> ultrafast
         let preset = match config.speed {
             1 => "veryslow",
             2 => "slow",
@@ -318,7 +374,7 @@ fn compress_mp4_with_ffmpeg(input: &[u8], config: &ProcessingConfig, lossless: b
 
         // Audio encoding
         cmd.arg("-c:a").arg("aac");
-        cmd.arg("-b:a").arg("128k");
+        cmd.arg("-b:a").arg(format!("{}k", audio_kbps));
 
         // Strip metadata
         if config.strip != StripMode::None {

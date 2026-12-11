@@ -5,7 +5,9 @@ pub mod wav;
 pub mod webp;
 pub mod mp4;
 
-use image::DynamicImage;
+use std::io::Cursor;
+
+use image::{DynamicImage, ImageDecoder, ImageReader};
 
 use crate::config::ProcessingConfig;
 use crate::error::ProcessingError;
@@ -16,13 +18,203 @@ pub trait ImageProcessor: Send + Sync {
     fn process(&self, input: &[u8], config: &ProcessingConfig) -> Result<Vec<u8>, ProcessingError>;
 }
 
+/// Decode an image from memory and apply EXIF orientation metadata so rotated phone photos stay upright.
+pub fn decode_image(
+    input: &[u8],
+    format: Option<image::ImageFormat>,
+) -> Result<DynamicImage, ProcessingError> {
+    let reader = match format {
+        Some(fmt) => ImageReader::with_format(Cursor::new(input), fmt),
+        None => ImageReader::new(Cursor::new(input))
+            .with_guessed_format()
+            .map_err(|e| ProcessingError::Decode(e.to_string()))?,
+    };
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| ProcessingError::Decode(e.to_string()))?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| ProcessingError::Decode(e.to_string()))?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
 /// Resize image according to config. Returns the image unchanged if no resize is requested.
 /// If only width or height is set, the other dimension is calculated to preserve aspect ratio.
+/// When `config.no_upscale` is set, dimensions are never increased beyond the original size.
 pub fn maybe_resize(img: DynamicImage, config: &ProcessingConfig) -> DynamicImage {
+    let (orig_w, orig_h) = (img.width(), img.height());
     match (config.resize_width, config.resize_height) {
         (None, None) => img,
-        (Some(w), Some(h)) => img.resize_exact(w, h, image::imageops::FilterType::Lanczos3),
-        (Some(w), None) => img.resize(w, u32::MAX, image::imageops::FilterType::Lanczos3),
-        (None, Some(h)) => img.resize(u32::MAX, h, image::imageops::FilterType::Lanczos3),
+        (Some(w), Some(h)) => {
+            if config.no_upscale {
+                let target_w = w.min(orig_w);
+                let target_h = h.min(orig_h);
+                if target_w == orig_w && target_h == orig_h {
+                    return img;
+                }
+                img.resize_exact(target_w, target_h, image::imageops::FilterType::Lanczos3)
+            } else {
+                img.resize_exact(w, h, image::imageops::FilterType::Lanczos3)
+            }
+        }
+        (Some(w), None) => {
+            if config.no_upscale && orig_w <= w {
+                return img;
+            }
+            img.resize(w, u32::MAX, image::imageops::FilterType::Lanczos3)
+        }
+        (None, Some(h)) => {
+            if config.no_upscale && orig_h <= h {
+                return img;
+            }
+            img.resize(u32::MAX, h, image::imageops::FilterType::Lanczos3)
+        }
+    }
+}
+
+/// Encode using `config.quality`, then binary-search lower qualities if `config.max_size` is exceeded.
+pub fn encode_within_max_size(
+    config: &ProcessingConfig,
+    encode: impl Fn(u8) -> Result<Vec<u8>, ProcessingError>,
+) -> Result<Vec<u8>, ProcessingError> {
+    let initial = encode(config.quality)?;
+    let Some(limit) = config.max_size else {
+        return Ok(initial);
+    };
+    if config.no_lossy || initial.len() as u64 <= limit || config.quality <= 1 {
+        if initial.len() as u64 > limit {
+            log::warn!(
+                "Output ({} bytes) still exceeds --max-size ({} bytes)",
+                initial.len(),
+                limit
+            );
+        }
+        return Ok(initial);
+    }
+
+    let mut lo: u8 = 1;
+    let mut hi: u8 = config.quality - 1;
+    let mut best_fit: Option<Vec<u8>> = None;
+    let mut smallest = initial;
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = encode(mid)?;
+        if candidate.len() < smallest.len() {
+            smallest = candidate.clone();
+        }
+        if candidate.len() as u64 <= limit {
+            best_fit = Some(candidate);
+            if mid == u8::MAX {
+                break;
+            }
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+
+    if let Some(fit) = best_fit {
+        Ok(fit)
+    } else {
+        log::warn!(
+            "Smallest output ({} bytes) still exceeds --max-size ({} bytes); consider adding --width/--height",
+            smallest.len(),
+            limit
+        );
+        Ok(smallest)
+    }
+}
+
+/// Build an ffmpeg `scale=...` video filter string (even dimensions for H.264/VP9).
+pub fn ffmpeg_scale_filter(config: &ProcessingConfig) -> Option<String> {
+    match (config.resize_width, config.resize_height) {
+        (None, None) => None,
+        (Some(w), Some(h)) if config.no_upscale => Some(format!(
+            "scale=trunc(min(iw\\,{w})/2)*2:trunc(min(ih\\,{h})/2)*2"
+        )),
+        (Some(w), None) if config.no_upscale => {
+            Some(format!("scale=trunc(min(iw\\,{w})/2)*2:-2"))
+        }
+        (None, Some(h)) if config.no_upscale => {
+            Some(format!("scale=-2:trunc(min(ih\\,{h})/2)*2"))
+        }
+        (w, h) => Some(format!(
+            "scale={}:{}",
+            w.map_or(-2, |w| (w as i64 / 2 * 2).max(2)),
+            h.map_or(-2, |h| (h as i64 / 2 * 2).max(2))
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maybe_resize_respects_no_upscale() {
+        let img = DynamicImage::new_rgba8(200, 100);
+
+        let upscale_cfg = ProcessingConfig {
+            resize_width: Some(400),
+            no_upscale: false,
+            ..Default::default()
+        };
+        let resized = maybe_resize(img.clone(), &upscale_cfg);
+        assert_eq!((resized.width(), resized.height()), (400, 200));
+
+        let no_upscale_cfg = ProcessingConfig {
+            resize_width: Some(400),
+            no_upscale: true,
+            ..Default::default()
+        };
+        let kept = maybe_resize(img.clone(), &no_upscale_cfg);
+        assert_eq!((kept.width(), kept.height()), (200, 100));
+
+        let shrink_cfg = ProcessingConfig {
+            resize_width: Some(100),
+            no_upscale: true,
+            ..Default::default()
+        };
+        let shrunk = maybe_resize(img, &shrink_cfg);
+        assert_eq!((shrunk.width(), shrunk.height()), (100, 50));
+    }
+
+    #[test]
+    fn encode_within_max_size_binary_searches_quality() {
+        let cfg = ProcessingConfig {
+            quality: 80,
+            max_size: Some(35),
+            ..Default::default()
+        };
+        // Synthetic encoder where output length == quality
+        let out = encode_within_max_size(&cfg, |q| Ok(vec![0u8; q as usize])).unwrap();
+        assert_eq!(out.len(), 35);
+
+        // When even quality 1 exceeds limit, returns smallest (len 10)
+        let tight = ProcessingConfig {
+            quality: 80,
+            max_size: Some(5),
+            ..Default::default()
+        };
+        let out = encode_within_max_size(&tight, |q| Ok(vec![0u8; q as usize + 9])).unwrap();
+        assert_eq!(out.len(), 10);
+    }
+
+    #[test]
+    fn ffmpeg_scale_filter_handles_no_upscale() {
+        let cfg = ProcessingConfig {
+            resize_width: Some(1280),
+            no_upscale: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            ffmpeg_scale_filter(&cfg).as_deref(),
+            Some("scale=trunc(min(iw\\,1280)/2)*2:-2")
+        );
     }
 }

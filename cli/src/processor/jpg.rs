@@ -6,7 +6,7 @@ use image::codecs::jpeg::JpegEncoder;
 use crate::config::ProcessingConfig;
 use crate::error::ProcessingError;
 use crate::format::ImageFormat;
-use crate::processor::{ImageProcessor, maybe_resize};
+use crate::processor::{ImageProcessor, decode_image, encode_within_max_size, maybe_resize};
 
 pub struct JpgProcessor;
 
@@ -16,27 +16,35 @@ impl ImageProcessor for JpgProcessor {
     }
 
     fn process(&self, input: &[u8], config: &ProcessingConfig) -> Result<Vec<u8>, ProcessingError> {
-        let img = image::load_from_memory_with_format(input, image::ImageFormat::Jpeg)
-            .map_err(|e| ProcessingError::Decode(e.to_string()))?;
-
-        // Resize if requested
+        let img = decode_image(input, Some(image::ImageFormat::Jpeg))?;
         let img = maybe_resize(img, config);
 
         let rgb = img.to_rgb8();
         let (width, height) = img.dimensions();
 
-        let quality = if config.no_lossy { 100 } else { config.quality };
+        if config.no_lossy {
+            return encode_jpeg_rgb(rgb.as_raw(), width, height, 100);
+        }
 
-        let mut output = Vec::new();
-        let mut cursor = Cursor::new(&mut output);
-        let mut encoder = JpegEncoder::new_with_quality(&mut cursor, quality);
-
-        encoder
-            .encode(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
-            .map_err(|e| ProcessingError::Encode(e.to_string()))?;
-
-        Ok(output)
+        encode_within_max_size(config, |q| encode_jpeg_rgb(rgb.as_raw(), width, height, q))
     }
+}
+
+pub(crate) fn encode_jpeg_rgb(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<Vec<u8>, ProcessingError> {
+    let mut output = Vec::new();
+    let mut cursor = Cursor::new(&mut output);
+    let mut encoder = JpegEncoder::new_with_quality(&mut cursor, quality);
+
+    encoder
+        .encode(raw, width, height, image::ExtendedColorType::Rgb8)
+        .map_err(|e| ProcessingError::Encode(e.to_string()))?;
+
+    Ok(output)
 }
 
 /// Display metadata from a JPEG file

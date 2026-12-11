@@ -52,6 +52,10 @@ pub struct ProcessingConfig {
     pub resize_width: Option<u32>,
     /// Target height for resize (None = no resize)
     pub resize_height: Option<u32>,
+    /// Do not upscale images or videos beyond their original dimensions
+    pub no_upscale: bool,
+    /// Target maximum output file size in bytes (None = no cap)
+    pub max_size: Option<u64>,
     /// Audio bitrate for ffmpeg conversion, e.g. "192k" (None = derived from quality)
     pub audio_bitrate: Option<String>,
     /// Trim start for ffmpeg conversion, e.g. "1:30" or "90"
@@ -73,9 +77,63 @@ impl Default for ProcessingConfig {
             fps: 1.0,
             resize_width: None,
             resize_height: None,
+            no_upscale: false,
+            max_size: None,
             audio_bitrate: None,
             start: None,
             end: None,
         }
+    }
+}
+
+/// Parse a human-readable byte size like "500K", "2M", "1.5MB", "1024", "1G".
+pub fn parse_byte_size(s: &str) -> Result<u64, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("size cannot be empty".to_string());
+    }
+
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(trimmed.len());
+    let (num_part, unit_part) = trimmed.split_at(split_idx);
+    let value: f64 = num_part
+        .parse()
+        .map_err(|_| format!("invalid size number: '{s}'"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("size must be positive: '{s}'"));
+    }
+
+    let mult: f64 = match unit_part.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        other => return Err(format!("unknown size unit '{other}' (use B, K/KB, M/MB, G/GB)")),
+    };
+
+    let bytes = (value * mult).round();
+    if bytes < 1.0 || bytes > u64::MAX as f64 {
+        return Err(format!("size out of range: '{s}'"));
+    }
+    Ok(bytes as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_byte_size_variants() {
+        assert_eq!(parse_byte_size("1024").unwrap(), 1024);
+        assert_eq!(parse_byte_size("500B").unwrap(), 500);
+        assert_eq!(parse_byte_size("500K").unwrap(), 500 * 1024);
+        assert_eq!(parse_byte_size("2mb").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1.5M").unwrap(), 1572864);
+        assert_eq!(parse_byte_size("1G").unwrap(), 1024 * 1024 * 1024);
+        assert!(parse_byte_size("").is_err());
+        assert!(parse_byte_size("0").is_err());
+        assert!(parse_byte_size("-10M").is_err());
+        assert!(parse_byte_size("10TB").is_err());
     }
 }

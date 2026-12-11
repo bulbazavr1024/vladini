@@ -8,33 +8,77 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: macos-14 # Apple Silicon (arm64)
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            archive: vladini-macos-arm64.tar.gz
+          - os: windows-latest
+            archive: vladini-windows-x86_64.zip
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
 
       - name: Check tag matches Cargo version
+        shell: bash
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" cli/Cargo.toml
 
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
       - name: Test
-        run: |
-          brew install ffmpeg
-          cargo test --locked
+        run: cargo test --locked
 
       - name: Build
         run: cargo build --release --locked
 
-      - name: Package
-        run: tar -czf vladini-macos-arm64.tar.gz -C target/release vladini
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: tar -czf ${{ matrix.archive }} -C target/release vladini
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/vladini.exe -DestinationPath ${{ matrix.archive }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum vladini-macos-arm64.tar.gz vladini-windows-x86_64.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" vladini-macos-arm64.tar.gz --generate-notes
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/vladini-macos-arm64.tar.gz \
+            dist/vladini-windows-x86_64.zip \
+            dist/SHA256SUMS.txt \
+            --generate-notes
 
       - name: Update Homebrew formula
         run: |
-          sha=$(shasum -a 256 vladini-macos-arm64.tar.gz | cut -d' ' -f1)
+          sha=$(sha256sum dist/vladini-macos-arm64.tar.gz | cut -d' ' -f1)
           git fetch origin main
           git checkout -B main FETCH_HEAD
           mkdir -p Formula
