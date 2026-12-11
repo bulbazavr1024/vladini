@@ -1,9 +1,9 @@
 class Vladini < Formula
   desc "Compress, convert and strip metadata of images, audio and video"
   homepage "https://github.com/bulbazavr1024/vladini"
-  url "https://github.com/bulbazavr1024/vladini/releases/download/v0.2.0/vladini-macos-arm64.tar.gz"
-  version "0.2.0"
-  sha256 "183a74d3c6bd73547fefb3b78ffa3f1e5c890bed895e7d70303503df0b616336"
+  url "https://github.com/bulbazavr1024/vladini/releases/download/v0.3.0/vladini-macos-arm64.tar.gz"
+  version "0.3.0"
+  sha256 "620b2e24a3c4a02c6253f90848215833ae88ac439a1bdcb4f6d7f5a3bc9530f6"
 
   depends_on arch: :arm64
   depends_on :macos
