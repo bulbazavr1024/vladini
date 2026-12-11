@@ -8,6 +8,7 @@ use crate::processor::jpg::encode_jpeg_rgb;
 use crate::processor::mp4::{is_ffmpeg_available, target_video_kbps};
 use crate::processor::png::encode_png_image;
 use crate::processor::{decode_image, encode_within_max_size, ffmpeg_scale_filter, maybe_resize};
+use crate::video::{atempo_chain, video_speed_filter};
 
 /// Input extensions `convert` picks up when walking a directory
 pub const MEDIA_EXTENSIONS: &[&str] = &[
@@ -291,6 +292,9 @@ pub fn convert_media(input: &Path, output: &Path, config: &ProcessingConfig) -> 
 
     if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
         cmd.arg("-vn");
+        if let Some(rate) = config.speed_rate {
+            cmd.arg("-af").arg(atempo_chain(rate)?);
+        }
         match &config.audio_bitrate {
             Some(bitrate) => cmd.arg("-b:a").arg(bitrate),
             // Vorbis rejects fixed bitrates outside a per-channel range; VBR quality 0-10 always works
@@ -305,16 +309,33 @@ pub fn convert_media(input: &Path, output: &Path, config: &ProcessingConfig) -> 
             }
         };
     } else {
-        if let Some(bitrate) = &config.audio_bitrate {
-            cmd.arg("-b:a").arg(bitrate);
+        if config.mute {
+            cmd.arg("-an");
+        } else {
+            if let Some(bitrate) = &config.audio_bitrate {
+                cmd.arg("-b:a").arg(bitrate);
+            }
+            if ext != "gif" {
+                if let Some(rate) = config.speed_rate {
+                    cmd.arg("-af").arg(atempo_chain(rate)?);
+                }
+            }
         }
 
-        let audio_kbps = config
-            .audio_bitrate
-            .as_deref()
-            .and_then(parse_kbps)
-            .unwrap_or(128);
-        let clip_duration = effective_duration_secs(input, config.start.as_deref(), config.end.as_deref());
+        let audio_kbps = if config.mute {
+            0
+        } else {
+            config
+                .audio_bitrate
+                .as_deref()
+                .and_then(parse_kbps)
+                .unwrap_or(128)
+        };
+        let clip_duration = effective_duration_secs(input, config.start.as_deref(), config.end.as_deref())
+            .map(|d| match config.speed_rate {
+                Some(rate) if rate > 0.0 => d / rate as f64,
+                _ => d,
+            });
 
         if ext != "gif" {
             if let Some(vkbps) = config
@@ -332,13 +353,25 @@ pub fn convert_media(input: &Path, output: &Path, config: &ProcessingConfig) -> 
             }
         }
 
-        let scale = ffmpeg_scale_filter(config);
+        let mut vparts = Vec::new();
+        if let Some(rate) = config.speed_rate {
+            vparts.push(video_speed_filter(rate)?);
+        }
+        if let Some(scale) = ffmpeg_scale_filter(config) {
+            vparts.push(scale);
+        }
         let filter = if ext == "gif" {
             // Palette built from the clip itself; the default fixed palette looks washed out
-            let prefix = scale.map(|s| s + ",").unwrap_or_default();
+            let prefix = if vparts.is_empty() {
+                String::new()
+            } else {
+                vparts.join(",") + ","
+            };
             Some(format!("{}split[a][b];[a]palettegen[p];[b][p]paletteuse", prefix))
+        } else if vparts.is_empty() {
+            None
         } else {
-            scale
+            Some(vparts.join(","))
         };
         if let Some(filter) = filter {
             cmd.arg("-vf").arg(filter);

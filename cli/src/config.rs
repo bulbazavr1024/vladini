@@ -30,6 +30,90 @@ impl FromStr for StripMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    Web,
+    Discord,
+    Telegram,
+}
+
+impl fmt::Display for Preset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Web => write!(f, "web"),
+            Self::Discord => write!(f, "discord"),
+            Self::Telegram => write!(f, "telegram"),
+        }
+    }
+}
+
+impl FromStr for Preset {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "web" => Ok(Self::Web),
+            "discord" => Ok(Self::Discord),
+            "telegram" | "tg" => Ok(Self::Telegram),
+            _ => Err(format!("unknown preset '{s}' (use web, discord, or telegram)")),
+        }
+    }
+}
+
+impl Preset {
+    /// Apply preset defaults to `config`, letting explicit CLI overrides win.
+    pub fn apply(
+        self,
+        config: &mut ProcessingConfig,
+        quality_explicit: bool,
+        strip_explicit: bool,
+    ) {
+        match self {
+            Self::Web => {
+                if !quality_explicit {
+                    config.quality = 80;
+                }
+                if config.resize_width.is_none() && config.resize_height.is_none() {
+                    config.resize_width = Some(1920);
+                }
+                config.no_upscale = true;
+                if !strip_explicit {
+                    config.strip = StripMode::All;
+                }
+            }
+            Self::Discord => {
+                if !quality_explicit {
+                    config.quality = 80;
+                }
+                if config.resize_width.is_none() && config.resize_height.is_none() {
+                    config.resize_width = Some(1280);
+                }
+                config.no_upscale = true;
+                if config.max_size.is_none() {
+                    config.max_size = Some(10 * 1024 * 1024);
+                }
+                if !strip_explicit {
+                    config.strip = StripMode::All;
+                }
+            }
+            Self::Telegram => {
+                if !quality_explicit {
+                    config.quality = 85;
+                }
+                if config.resize_width.is_none() && config.resize_height.is_none() {
+                    config.resize_width = Some(1600);
+                }
+                config.no_upscale = true;
+                if config.max_size.is_none() {
+                    config.max_size = Some(20 * 1024 * 1024);
+                }
+                if !strip_explicit {
+                    config.strip = StripMode::All;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessingConfig {
     /// Quantization quality 0-100 (lower = smaller file, worse quality)
@@ -62,6 +146,10 @@ pub struct ProcessingConfig {
     pub start: Option<String>,
     /// Trim end (position in the source) for ffmpeg conversion
     pub end: Option<String>,
+    /// Strip audio stream from video outputs (`-an`)
+    pub mute: bool,
+    /// Playback speed multiplier for audio/video (e.g. 2.0 = 2x faster, 0.5 = 2x slower)
+    pub speed_rate: Option<f32>,
 }
 
 impl Default for ProcessingConfig {
@@ -82,6 +170,8 @@ impl Default for ProcessingConfig {
             audio_bitrate: None,
             start: None,
             end: None,
+            mute: false,
+            speed_rate: None,
         }
     }
 }

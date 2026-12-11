@@ -5,6 +5,7 @@ use crate::config::{ProcessingConfig, StripMode};
 use crate::error::ProcessingError;
 use crate::format::ImageFormat;
 use crate::processor::{ImageProcessor, ffmpeg_scale_filter};
+use crate::video::{atempo_chain, video_speed_filter};
 
 pub struct Mp4Processor;
 
@@ -322,7 +323,11 @@ fn compress_mp4_with_ffmpeg(
         // Lossless: copy video/audio streams, only strip metadata
         log::debug!("Using ffmpeg copy mode (no re-encoding)");
         cmd.arg("-c:v").arg("copy");
-        cmd.arg("-c:a").arg("copy");
+        if config.mute {
+            cmd.arg("-an");
+        } else {
+            cmd.arg("-c:a").arg("copy");
+        }
 
         // Strip metadata based on config
         match config.strip {
@@ -340,10 +345,14 @@ fn compress_mp4_with_ffmpeg(
         // Video encoding
         cmd.arg("-c:v").arg("libx264");
 
-        let audio_kbps = 128u32;
+        let audio_kbps = if config.mute { 0 } else { 128u32 };
+        let effective_duration = match config.speed_rate {
+            Some(rate) if rate > 0.0 => duration_secs / rate as f64,
+            _ => duration_secs,
+        };
         if let Some(vkbps) = config
             .max_size
-            .and_then(|limit| target_video_kbps(limit, duration_secs, audio_kbps))
+            .and_then(|limit| target_video_kbps(limit, effective_duration, audio_kbps))
         {
             log::debug!("Using ffmpeg target bitrate {}k for --max-size", vkbps);
             cmd.arg("-b:v").arg(format!("{}k", vkbps));
@@ -357,8 +366,15 @@ fn compress_mp4_with_ffmpeg(
             cmd.arg("-crf").arg(crf.to_string());
         }
 
+        let mut vfilters = Vec::new();
+        if let Some(rate) = config.speed_rate {
+            vfilters.push(video_speed_filter(rate)?);
+        }
         if let Some(scale) = ffmpeg_scale_filter(config) {
-            cmd.arg("-vf").arg(scale);
+            vfilters.push(scale);
+        }
+        if !vfilters.is_empty() {
+            cmd.arg("-vf").arg(vfilters.join(","));
         }
 
         // Map speed (1-10) to preset
@@ -373,8 +389,15 @@ fn compress_mp4_with_ffmpeg(
         cmd.arg("-preset").arg(preset);
 
         // Audio encoding
-        cmd.arg("-c:a").arg("aac");
-        cmd.arg("-b:a").arg(format!("{}k", audio_kbps));
+        if config.mute {
+            cmd.arg("-an");
+        } else {
+            if let Some(rate) = config.speed_rate {
+                cmd.arg("-af").arg(atempo_chain(rate)?);
+            }
+            cmd.arg("-c:a").arg("aac");
+            cmd.arg("-b:a").arg(format!("{}k", audio_kbps));
+        }
 
         // Strip metadata
         if config.strip != StripMode::None {

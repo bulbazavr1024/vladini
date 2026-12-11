@@ -259,6 +259,7 @@ convert [OPTIONS] <INPUT> [OUTPUT]
 
 inspect [OPTIONS] <INPUT>
   -r, --recursive
+  --json                     # Machine-readable JSON output (supports all media via ffprobe)
 
 extract [OPTIONS] <INPUT> <OUTPUT>
   -f, --fps <N>              # Default: 1, 0=all
@@ -267,6 +268,14 @@ extract [OPTIONS] <INPUT> <OUTPUT>
   --end <pos>
   -r, --recursive
 
+trim <INPUT> <OUTPUT> [--start <pos>] [--end <pos>] [--reencode] [--mute]
+concat <INPUTS...> -o <OUTPUT> [--reencode]
+mute <INPUT> [OUTPUT] [-r] [--backup]
+crop <INPUT> [OUTPUT] [--aspect W:H] [--trim [--tolerance N]] [--x --y --width --height] [-r] [--backup] [--dry-run]
+strip <INPUT> [OUTPUT] [--mode all|safe] [-r] [--backup] [--dry-run]
+pdf <INPUTS...> -o <OUTPUT.pdf> [-q 85] [--width --height] [-r]
+favicon <INPUT> <OUTPUT_DIR> [--name App]
+paste <OUTPUT> [-q 80] [--no-lossy] [--width --height] [--no-upscale] [--max-size]
 update [--check]             # Self-update from GitHub Releases (verifies SHA256SUMS.txt)
 completions <SHELL>          # Generate shell completion script (zsh, bash, fish, powershell, elvish)
 ```

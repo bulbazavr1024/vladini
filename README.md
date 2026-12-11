@@ -34,12 +34,13 @@ vladini/
 
 ### Operations
 
-- **Compress**: Reduce file size with lossy/lossless algorithms, optional resize (`--width/--height`, `--no-upscale`), `--max-size`, and parallel jobs (`-j`)
-- **Convert**: Transform between image formats (PNG ↔ JPG ↔ WebP → AVIF, plus HEIC/HEIF input), or convert audio/video (e.g. `--to mp3`, `--to mp4`) via ffmpeg. Supports resizing (`--no-upscale`), `--max-size`, trimming (`--start/--end`), audio bitrate (`-b`), `--dry-run`, `--delete-source`, and parallel jobs (`-j`)
-- **Inspect**: View detailed metadata
+- **Compress**: Reduce file size with lossy/lossless algorithms, presets (`--preset web|discord|telegram`), resize (`--width/--height`, `--no-upscale`), `--max-size`, `--mute`, `--speed-rate`, and parallel jobs (`-j`)
+- **Convert**: Transform between image formats (PNG ↔ JPG ↔ WebP → AVIF, plus HEIC/HEIF input), or convert audio/video (e.g. `--to mp3`, `--to mp4`, GIF) via ffmpeg. Supports presets, resizing (`--no-upscale`), `--max-size`, trimming (`--start/--end`), `--mute`, `--speed-rate`, audio bitrate (`-b`), `--dry-run`, `--delete-source`, and parallel jobs (`-j`)
+- **Trim / Concat / Mute**: Fast lossless stream-copy video/audio trimming (`vladini trim`), concatenation (`vladini concat`), and audio removal (`vladini mute`)
+- **Crop / Strip / Pdf / Favicon / Paste**: Center aspect-ratio crop & auto-trim borders (`vladini crop`), lossless metadata stripping (`vladini strip`), multi-page image-to-PDF (`vladini pdf`), web favicon pack generator (`vladini favicon`), and clipboard-to-compressed-image (`vladini paste`)
+- **Inspect**: View detailed metadata for all media formats (native + `ffprobe`), with `--json` output
 - **Extract**: Extract video frames (MP4, MOV, MKV, WebM, AVI, ...) to PNG/JPG/WebP with optional `--start/--end`
-- **Update**: Self-update to the latest GitHub Release (`vladini update`, or `vladini update --check`)
-- **Completions**: Generate shell completions (`vladini completions zsh`)
+- **Update & Completions**: Self-update from GitHub Releases (`vladini update`) and shell completions (`vladini completions zsh`)
 
 ## Quick Start
 
@@ -254,6 +255,12 @@ This is a personal project, but suggestions are welcome.
 - Check ffmpeg: `brew install ffmpeg` (macOS)
 
 ## Changelog
+
+### v0.4.0 (2026-12-11)
+- Added video/audio tools: `trim` (lossless stream-copy by default), `concat`, `mute`, plus `--mute` and `--speed-rate` in `compress` and `convert`
+- Added image/doc tools: `crop` (`--aspect`, `--trim`, manual rect), `strip`, `pdf` (multi-page image-to-PDF), `favicon` (multi-size `.ico`, PNGs, `site.webmanifest`), and `paste` (clipboard to compressed image)
+- Added `--preset web|discord|telegram` for `compress` and `convert`
+- Expanded `inspect` to all media formats via `ffprobe` and added `--json` output
 
 ### v0.3.0 (2026-12-11)
 - Added `vladini update` (with `--check` and `SHA256SUMS.txt` verification) and Windows x86_64 release builds in CI
